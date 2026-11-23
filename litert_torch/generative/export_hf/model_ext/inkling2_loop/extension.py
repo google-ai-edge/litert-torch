@@ -191,8 +191,7 @@ def _to_channels_last_conv_weight(tensor: torch.Tensor) -> torch.Tensor:
 
 _LAYER_PARAM_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
 _MSG_QUERY_RE = re.compile(r"^model\.message_input\.queries\.(\d+)$")
-_CONV_TAP_RE = re.compile(r"^(.+)\.conv_taps\.(\d+)$")
-_STATIC_TAP_RE = re.compile(r"^(.+)\.static_taps\.(\d+)$")
+_CONV_WEIGHT_RE = re.compile(r"^(.+)\.conv_weight$")
 
 _CONV_TAP_PREFIX_TO_RAW: dict[str, str] = {
     "self_attn.k_proj.sconv": "attn.k_sconv.weight",
@@ -271,8 +270,12 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
         "use_v2": True,
         "use_jinja_template": True,
         "cache_length": 4096,
+        "apply_gpu_composites": True,
+        "use_sdpa_composite": False,
+        "use_qkv_norm_rope_composite": False,
+        "use_swiglu_composite": False,
+        "use_bool_mask": False,
         "enable_gpu_dynamic_cache": False,
-        "apply_gpu_composites": False,
         "externalize_moe_weights": False,
     }
     if not is_npu:
@@ -341,6 +344,10 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
       model_config: transformers.PretrainedConfig,
   ) -> Any:
     text_cfg = modeling_inkling2_loop_static.unwrap_config(model_config)
+    # Keep `apply_gpu_composites` enabled by default so KV caches use in-place
+    # `odml.cache_update`, attention uses `odml.runtime_bmm`, and all static
+    # and dynamic short convolutions use in-place `odml.short_conv_step`
+    # (activating `AllocationPolicy::kGpuOptimizedInplace` on GPU).
     unsupported_flags = (
         (
             "split_cache",
@@ -348,14 +355,6 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
                 "Inkling2LoopExtension requires unified"
                 " Inkling2LoopLiteRTLMCache for looped KV + short-conv state"
                 " buffers."
-            ),
-        ),
-        (
-            "apply_gpu_composites",
-            (
-                "Dynamic short-conv states on full-attention layers update"
-                " out-of-place in this base CL, requiring"
-                " apply_gpu_composites=False."
             ),
         ),
         (
@@ -477,26 +476,58 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
     del export_config
     stripped = _strip_wrapper_prefixes(param_name)
 
-    # 1. Exact key match (already HF-converted state dict).
-    direct = try_load(stripped)
-    if direct is not None:
-      return direct
-
     text_cfg = (
         modeling_inkling2_loop_static.unwrap_config(model_config)
         if model_config is not None
         else None
     )
 
-    # 2. Top-level non-layer parameters.
+    # Handle `lm_head.weight` before generic direct passthrough so both raw
+    # (`unembed.weight`) and pre-converted HF (`lm_head.weight`) checkpoints
+    # are aligned to a multiple of 4 for ML Drift GPU TopK sampling.
     if stripped == "lm_head.weight":
-      raw = _try_load_with_prefixes(try_load, "unembed.weight")
+      raw = try_load(stripped)
+      if raw is None:
+        raw = _try_load_with_prefixes(try_load, "unembed.weight")
       if raw is None:
         return None
       unpadded = int(
           getattr(text_cfg, "unpadded_vocab_size", raw.shape[0]) or raw.shape[0]
       )
-      return raw[:unpadded].contiguous()
+      aligned = (
+          modeling_inkling2_loop_static.aligned_lm_head_vocab_size(text_cfg)
+          if text_cfg is not None
+          else unpadded
+      )
+      valid_rows = min(raw.shape[0], unpadded)
+      out = torch.zeros((aligned, raw.shape[1]), dtype=raw.dtype)
+      out[:valid_rows].copy_(raw[:valid_rows])
+      if aligned > unpadded:
+        # Keep padded rows near-zero (paired with -1e4 bias) with a strictly
+        # positive per-channel scale so XNNPACK CPU accepts INT8 lm_head.
+        out[unpadded:, 0] = 1e-4
+      return out.contiguous()
+
+    # 1. Exact key match (already HF-converted state dict).
+    direct = try_load(stripped)
+    if direct is not None:
+      return direct
+
+    # 2. Top-level non-layer parameters.
+    if stripped == "lm_head.bias":
+      if text_cfg is None:
+        return None
+      unpadded = int(text_cfg.unpadded_vocab_size)
+      aligned = modeling_inkling2_loop_static.aligned_lm_head_vocab_size(
+          text_cfg
+      )
+      if aligned <= unpadded:
+        return None
+      # Suppress the 4-alignment padding tokens (e.g. 200058..200060) before
+      # logit softcapping so GPU TopK never selects them.
+      bias = torch.zeros((aligned,), dtype=torch.float32)
+      bias[unpadded:] = -1e4
+      return bias
 
     if stripped == "model.embed_tokens.weight":
       return _try_load_with_prefixes(try_load, "embed.weight")
@@ -509,6 +540,19 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
 
     if stripped == "model.final_input.query":
       return _try_load_with_prefixes(try_load, "attn_res.output_query")
+
+    if stripped == "model.message_input.all_queries":
+      merged = try_load("model.message_input.query")
+      if merged is None:
+        q = _try_load_with_prefixes(try_load, "middle_cycle_cross_pass_queries")
+        kv_q = _try_load_with_prefixes(
+            try_load, "middle_cycle_cross_pass_kv_queries"
+        )
+        if q is not None and kv_q is not None:
+          merged = merge_message_queries(q, kv_q)
+      if merged is not None:
+        return merged.reshape(-1, merged.shape[-1]).contiguous()
+      return None
 
     msg_m = _MSG_QUERY_RE.match(stripped)
     if msg_m:
@@ -597,6 +641,74 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
       )
       return moe_lib.flatten_expert_weight(deq)
 
+    if suffix == "self_attn.q_o_rel_sink_proj.weight":
+      parts = []
+      for raw_key, hf_key in (
+          ("attn.wq_du.weight", "self_attn.q_proj.linear.weight"),
+          ("attn.gate_attn.weight", "self_attn.o_proj.gate_proj.weight"),
+          (
+              "attn.wr_du.weight",
+              "self_attn.relative_position_bias.linear.weight",
+          ),
+          ("attn.attn_sink_proj.weight", "self_attn.sink_proj.weight"),
+      ):
+        t = _try_load_with_prefixes(try_load, f"layers.{layer_idx}.{raw_key}")
+        if t is None:
+          t = try_load(f"model.layers.{layer_idx}.{hf_key}")
+        if t is None:
+          return None
+        parts.append(t)
+      return torch.cat(parts, dim=0).contiguous()
+
+    if suffix in (
+        "self_attn.k_proj.fused_linear.weight",
+        "self_attn.v_proj.fused_linear.weight",
+    ):
+      kv = "k" if suffix.startswith("self_attn.k_proj.") else "v"
+      w_lin = _try_load_with_prefixes(
+          try_load, f"layers.{layer_idx}.attn.w{kv}_dv.weight"
+      )
+      if w_lin is None:
+        w_lin = try_load(
+            f"model.layers.{layer_idx}.self_attn.{kv}_proj.linear.weight"
+        )
+      w_dyn = _try_load_with_prefixes(
+          try_load, f"layers.{layer_idx}.attn.{kv}_sconv.weight_proj"
+      )
+      if w_dyn is None:
+        w_dyn = try_load(
+            f"model.layers.{layer_idx}.self_attn.{kv}_proj.sconv.weight_proj.weight"
+        )
+      if w_lin is not None and w_dyn is not None:
+        return torch.cat([w_lin, w_dyn], dim=0).contiguous()
+      return None
+
+    gate_ctrl_map = {
+        "q_message_gate.gate_proj.weight": ("attn", "q_message_gate"),
+        "k_message_gate.gate_proj.weight": ("k", "k_message_gate"),
+        "v_message_gate.gate_proj.weight": ("v", "v_message_gate"),
+        "mlp_message_gate.gate_proj.weight": ("mlp", "mlp_message_gate"),
+    }
+    if suffix in gate_ctrl_map:
+      ctrl_name, hf_gate = gate_ctrl_map[suffix]
+      w_f = _try_load_with_prefixes(
+          try_load, f"layers.{layer_idx}.controllers.{ctrl_name}.forget_weight"
+      )
+      if w_f is None:
+        w_f = try_load(
+            f"model.layers.{layer_idx}.{hf_gate}.forget_gate_proj.weight"
+        )
+      w_m = _try_load_with_prefixes(
+          try_load, f"layers.{layer_idx}.controllers.{ctrl_name}.gain_weight"
+      )
+      if w_m is None:
+        w_m = try_load(
+            f"model.layers.{layer_idx}.{hf_gate}.message_gate_proj.weight"
+        )
+      if w_f is not None and w_m is not None:
+        return torch.cat([w_f, w_m], dim=0).contiguous()
+      return None
+
     if suffix == "self_attn.relative_position_bias.proj_t":
       raw = _try_load_with_prefixes(
           try_load, f"layers.{layer_idx}.attn.rel_logits_proj.proj"
@@ -609,9 +721,25 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
         return raw.transpose(0, 1).contiguous()
       return None
 
-    conv_tap_m = _CONV_TAP_RE.match(suffix)
-    if conv_tap_m:
-      conv_prefix, tap_idx = conv_tap_m.group(1), int(conv_tap_m.group(2))
+    conv_w_m = _CONV_WEIGHT_RE.match(suffix)
+    if conv_w_m:
+      conv_prefix = conv_w_m.group(1)
+      # Dynamic short-conv (full-attention K/V): checkpoint `static_w` is
+      # `[K, C]` indexed by lag (newest -> oldest); flip to `[1, K, C]`
+      # oldest -> newest for `odml.short_conv_step`.
+      raw_static_key = _STATIC_TAP_PREFIX_TO_RAW.get(conv_prefix)
+      if raw_static_key is not None:
+        tensor = _try_load_with_prefixes(
+            try_load, f"layers.{layer_idx}.{raw_static_key}"
+        )
+        if tensor is None:
+          tensor = try_load(
+              f"model.layers.{layer_idx}.{conv_prefix}.static_weight"
+          )
+        if tensor is not None:
+          return tensor.flip(0).unsqueeze(0).contiguous()
+      # Static short-conv (sliding K/V, post-attn, post-MLP): `[C, 1, K]` ->
+      # `[1, K, C]` oldest -> newest.
       raw_conv_key = _CONV_TAP_PREFIX_TO_RAW.get(conv_prefix)
       tensor = None
       if raw_conv_key is not None:
@@ -623,25 +751,7 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
             f"model.layers.{layer_idx}.{conv_prefix}.conv1d.weight"
         )
       if tensor is not None:
-        cl = _to_channels_last_conv_weight(tensor)
-        return cl[:, tap_idx : tap_idx + 1, :].contiguous()
-      return None
-
-    static_tap_m = _STATIC_TAP_RE.match(suffix)
-    if static_tap_m:
-      static_prefix, tap_idx = static_tap_m.group(1), int(static_tap_m.group(2))
-      raw_static_key = _STATIC_TAP_PREFIX_TO_RAW.get(static_prefix)
-      tensor = None
-      if raw_static_key is not None:
-        tensor = _try_load_with_prefixes(
-            try_load, f"layers.{layer_idx}.{raw_static_key}"
-        )
-      if tensor is None:
-        tensor = try_load(
-            f"model.layers.{layer_idx}.{static_prefix}.static_weight"
-        )
-      if tensor is not None:
-        return tensor[tap_idx].contiguous()
+        return _to_channels_last_conv_weight(tensor)
       return None
 
     raw_suffix = _LAYER_SUFFIX_TO_RAW.get(suffix)

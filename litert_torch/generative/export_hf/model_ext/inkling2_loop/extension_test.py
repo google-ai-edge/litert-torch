@@ -138,14 +138,22 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
     cfg = _tiny_config()
 
     default_cfg = exportable_module_config.ExportableModuleConfig(
-        model="inkling2_loop", cache_length=16, batch_size=1
+        model="inkling2_loop",
+        cache_length=16,
+        batch_size=1,
+        apply_gpu_composites=True,
+        use_sdpa_composite=False,
+        use_qkv_norm_rope_composite=False,
+        use_swiglu_composite=False,
+        use_bool_mask=False,
+        enable_gpu_dynamic_cache=False,
     )
     updated = ext.update_export_config(default_cfg, cfg)
     self.assertEqual(updated.cache_implementation, "Inkling2LoopLiteRTLMCache")
+    self.assertTrue(updated.apply_gpu_composites)
 
     for flag_name in (
         "split_cache",
-        "apply_gpu_composites",
         "use_sdpa_composite",
         "use_qkv_norm_rope_composite",
         "use_swiglu_composite",
@@ -204,6 +212,70 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
         [0, 1, 2, 3, 4, 5, 2, 3, 2, 3],
     )
 
+  def test_lm_head_alignment_pads_non_multiple_of_4_vocab(self):
+    ext = inkling2_ext.Inkling2LoopExtension()
+    for vocab_size in (64, 58):
+      cfg = _tiny_config()
+      cfg.vocab_size = vocab_size
+      cfg.unpadded_vocab_size = 58
+      self.assertEqual(
+          inkling2_static.aligned_lm_head_vocab_size(cfg), 60
+      )
+
+      expected_pad = torch.zeros((2, cfg.hidden_size))
+      expected_pad[:, 0] = 1e-4
+
+      # Raw checkpoint (`unembed.weight` with `vocab_size` rows).
+      raw_unembed = torch.arange(
+          vocab_size * cfg.hidden_size, dtype=torch.float32
+      ).reshape(vocab_size, cfg.hidden_size)
+      resolved_raw = ext.resolve_checkpoint_tensor(
+          "lm_head.weight",
+          lambda name, t=raw_unembed: (
+              t if name == "model.llm.unembed.weight" else None
+          ),
+          model_config=cfg,
+      )
+      self.assertIsNotNone(resolved_raw)
+      self.assertEqual(tuple(resolved_raw.shape), (60, cfg.hidden_size))
+      torch.testing.assert_close(resolved_raw[:58], raw_unembed[:58])
+      torch.testing.assert_close(resolved_raw[58:], expected_pad)
+
+      # Pre-converted HF checkpoint (`lm_head.weight` with only 58 rows).
+      hf_lm_head = torch.arange(
+          58 * cfg.hidden_size, dtype=torch.float32
+      ).reshape(58, cfg.hidden_size)
+      resolved_hf = ext.resolve_checkpoint_tensor(
+          "lm_head.weight",
+          lambda name, t=hf_lm_head: t if name == "lm_head.weight" else None,
+          model_config=cfg,
+      )
+      self.assertIsNotNone(resolved_hf)
+      self.assertEqual(tuple(resolved_hf.shape), (60, cfg.hidden_size))
+      torch.testing.assert_close(resolved_hf[:58], hf_lm_head)
+      torch.testing.assert_close(resolved_hf[58:], expected_pad)
+
+      # Synthesized bias masks padded rows to -1e4.
+      resolved_bias = ext.resolve_checkpoint_tensor(
+          "lm_head.bias",
+          lambda name: None,
+          model_config=cfg,
+      )
+      self.assertIsNotNone(resolved_bias)
+      self.assertEqual(tuple(resolved_bias.shape), (60,))
+      torch.testing.assert_close(resolved_bias[:58], torch.zeros(58))
+      torch.testing.assert_close(
+          resolved_bias[58:], torch.full((2,), -1e4)
+      )
+
+      model = inkling2_static.Inkling2LoopStaticForCausalLM(cfg)
+      self.assertEqual(tuple(model.lm_head.weight.shape), (60, cfg.hidden_size))
+      self.assertIsNotNone(model.lm_head.bias)
+      torch.testing.assert_close(model.lm_head.bias[:58], torch.zeros(58))
+      torch.testing.assert_close(
+          model.lm_head.bias[58:], torch.full((2,), -1e4)
+      )
+
   def test_relative_position_bias_matches_upstream_gather(self):
     torch.manual_seed(0)
     cfg = _tiny_config()
@@ -220,6 +292,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
     actual = rel(h, rel_dist, pos)
 
     # Upstream reference: (relative_states @ proj).transpose(1, 2).gather(-1,i)
+    assert rel.linear is not None
     rel_states = rel.norm(rel.linear(h).view(1, 5, 4, cfg.d_rel), pos)
     rel_logits = (rel_states @ rel.proj_t.T).transpose(1, 2)
     gather_idx = rel_dist.clamp(0, 7).long().expand(1, 4, 5, 16)
@@ -240,15 +313,15 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
         conv_idx=0,
     )
     with torch.no_grad():
-      for tap in dconv.static_taps:
-        tap.normal_(0.0, 0.2)
+      dconv.conv_weight.normal_(0.0, 0.2)
     x = torch.randn(1, 6, 16)
     dyn_in = torch.randn(1, 6, 32)
     actual = dconv(x, dyn_in)
 
-    # Upstream 5D reference.
+    # Upstream 5D reference (conv_weight is oldest -> newest; flip to lag).
+    assert dconv.weight_proj is not None
     dyn_w = dconv.weight_proj(dyn_in).float().view(1, 6, 2, 1, 4)
-    static_w = torch.stack([t.float() for t in dconv.static_taps], dim=0)
+    static_w = dconv.conv_weight[0].float().flip(0)
     w = static_w.T.view(2, 8, 4) + dyn_w
     ctx = F.pad(x.float().transpose(1, 2), (3, 0))
     windows = (
@@ -341,6 +414,12 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
         "model.llm.attn_res.attn_queries.0": torch.randn(32),
         "model.llm.attn_res.mlp_queries.0": torch.randn(32),
         "model.llm.layers.0.attn.wq_du.weight": torch.randn(32, 32),
+        "model.llm.layers.0.attn.gate_attn.weight": torch.randn(32, 32),
+        "model.llm.layers.0.attn.wr_du.weight": torch.randn(16, 32),
+        "model.llm.layers.0.attn.attn_sink_proj.weight": torch.randn(4, 32),
+        "model.llm.layers.1.attn.wk_dv.weight": torch.randn(16, 32),
+        "model.llm.layers.1.attn.k_sconv.weight_proj": torch.randn(8, 32),
+        "model.llm.layers.2.controllers.attn.forget_weight": torch.randn(32, 8),
         "model.llm.layers.2.controllers.attn.gain_weight": torch.randn(32, 8),
         "model.llm.layers.0.attn.rel_logits_proj.proj": (
             torch.arange(4 * 8, dtype=torch.float32).reshape(4, 8)
@@ -388,24 +467,42 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
     self.assertIsNotNone(lm_head)
     self.assertEqual(tuple(lm_head.shape), (60, 32))
 
-    msg_q0 = ext.resolve_checkpoint_tensor(
-        "model.message_input.queries.0", try_load, cfg
+    all_msg_q = ext.resolve_checkpoint_tensor(
+        "model.message_input.all_queries", try_load, cfg
     )
-    self.assertIsNotNone(msg_q0)
-    self.assertEqual(tuple(msg_q0.shape), (4, 32))
+    self.assertIsNotNone(all_msg_q)
+    self.assertEqual(tuple(all_msg_q.shape), (8, 32))
     # Verify [Q, K, V, MLP] ordering for loop layer 0.
     torch.testing.assert_close(
-        msg_q0[0], raw["model.llm.middle_cycle_cross_pass_queries"][0]
+        all_msg_q[0], raw["model.llm.middle_cycle_cross_pass_queries"][0]
     )
     torch.testing.assert_close(
-        msg_q0[1], raw["model.llm.middle_cycle_cross_pass_kv_queries"][0]
+        all_msg_q[1], raw["model.llm.middle_cycle_cross_pass_kv_queries"][0]
     )
     torch.testing.assert_close(
-        msg_q0[2], raw["model.llm.middle_cycle_cross_pass_kv_queries"][1]
+        all_msg_q[2], raw["model.llm.middle_cycle_cross_pass_kv_queries"][1]
     )
     torch.testing.assert_close(
-        msg_q0[3], raw["model.llm.middle_cycle_cross_pass_queries"][1]
+        all_msg_q[3], raw["model.llm.middle_cycle_cross_pass_queries"][1]
     )
+
+    fused_q = ext.resolve_checkpoint_tensor(
+        "model.layers.0.self_attn.q_o_rel_sink_proj.weight", try_load, cfg
+    )
+    self.assertIsNotNone(fused_q)
+    self.assertEqual(tuple(fused_q.shape), (32 + 32 + 16 + 4, 32))
+
+    fused_k = ext.resolve_checkpoint_tensor(
+        "model.layers.1.self_attn.k_proj.fused_linear.weight", try_load, cfg
+    )
+    self.assertIsNotNone(fused_k)
+    self.assertEqual(tuple(fused_k.shape), (16 + 8, 32))
+
+    fused_gate = ext.resolve_checkpoint_tensor(
+        "model.layers.2.q_message_gate.gate_proj.weight", try_load, cfg
+    )
+    self.assertIsNotNone(fused_gate)
+    self.assertEqual(tuple(fused_gate.shape), (64, 8))
 
     proj_t = ext.resolve_checkpoint_tensor(
         "model.layers.0.self_attn.relative_position_bias.proj_t", try_load, cfg
@@ -416,23 +513,24 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
         proj_t, raw["model.llm.layers.0.attn.rel_logits_proj.proj"].T
     )
 
-    conv_tap2 = ext.resolve_checkpoint_tensor(
-        "model.layers.0.post_attention_convolution.conv_taps.2", try_load, cfg
+    conv_w = ext.resolve_checkpoint_tensor(
+        "model.layers.0.post_attention_convolution.conv_weight", try_load, cfg
     )
-    self.assertIsNotNone(conv_tap2)
-    self.assertEqual(tuple(conv_tap2.shape), (1, 1, 32))
+    self.assertIsNotNone(conv_w)
+    self.assertEqual(tuple(conv_w.shape), (1, 4, 32))
     torch.testing.assert_close(
-        conv_tap2.reshape(32),
+        conv_w[0, 2],
         raw["model.llm.layers.0.attn_sconv.weight"][:, 0, 2],
     )
 
-    static_tap3 = ext.resolve_checkpoint_tensor(
-        "model.layers.1.self_attn.k_proj.sconv.static_taps.3", try_load, cfg
+    static_w = ext.resolve_checkpoint_tensor(
+        "model.layers.1.self_attn.k_proj.sconv.conv_weight", try_load, cfg
     )
-    self.assertIsNotNone(static_tap3)
-    self.assertEqual(tuple(static_tap3.shape), (16,))
+    self.assertIsNotNone(static_w)
+    self.assertEqual(tuple(static_w.shape), (1, 4, 16))
+    # Oldest tap (index 0) corresponds to lag 3 in checkpoint static_w.
     torch.testing.assert_close(
-        static_tap3, raw["model.llm.layers.1.attn.k_sconv.static_w"][3]
+        static_w[0, 0], raw["model.llm.layers.1.attn.k_sconv.static_w"][3]
     )
 
     # attn_queries.0 maps to layers.1.attention_input.query (+1 offset).
@@ -947,7 +1045,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           use_v2=True,
           bundle_litert_lm=True,
           keep_temporary_files=True,
-          apply_gpu_composites=False,
+          apply_gpu_composites=True,
           externalize_weights=False,
           delete_in_memory_params=True,
       )
@@ -995,11 +1093,13 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
 
       # Verify full ML Drift GPU delegate compatibility: zero GATHER_ND ops,
       # zero constant-input RESHAPE / SLICE / STRIDED_SLICE / TRANSPOSE ops,
-      # and every constant GATHER input has a dtype accepted by
-      # `litert::ml_drift::ObjectReader::AddConstInput`.
+      # zero BFLOAT16 tensors (avoids YNNPACK CPU fallbacks), and every constant
+      # GATHER input has a dtype accepted by `ObjectReader::AddConstInput`.
       gather_nd_ops = []
       const_input_gpu_unsupported_ops = []
       const_gather_bad_dtype_ops = []
+      bf16_tensors = []
+      composite_counts: dict[str, int] = {}
       const_forbidden_builtins = {
           22: "RESHAPE",
           39: "TRANSPOSE",
@@ -1018,9 +1118,20 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           qtyping.TensorType.INT32,
       }
       for sg_idx, sg in enumerate(fb_model.subgraphs):
+        for t in sg.tensors:
+          if t.type == qtyping.TensorType.BFLOAT16:
+            bf16_tensors.append((sg_idx, t.name))
         for op_idx, op in enumerate(sg.operators):
           op_code = fb_model.operatorCodes[op.opcodeIndex]
           builtin = max(op_code.deprecatedBuiltinCode, op_code.builtinCode)
+          if (
+              builtin == qtyping.BuiltinOperator.STABLEHLO_COMPOSITE
+              and getattr(op, "builtinOptions2", None) is not None
+          ):
+            comp_name = getattr(op.builtinOptions2, "name", b"")
+            if isinstance(comp_name, bytes):
+              comp_name = comp_name.decode("utf-8", errors="ignore")
+            composite_counts[comp_name] = composite_counts.get(comp_name, 0) + 1
           # BuiltinOperator.GATHER_ND == 107, GATHER == 36.
           if builtin == 107:
             gather_nd_ops.append(
@@ -1069,6 +1180,54 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           "Found constant-input GATHER ops with unsupported ML Drift"
           f" ObjectReader::AddConstInput dtype: {const_gather_bad_dtype_ops}",
       )
+      self.assertEmpty(bf16_tensors, f"Found BFLOAT16 tensors: {bf16_tensors}")
+      # Verify sensitive small routing / position / AttnRes weights stay float
+      # (MessageAttentionResidual emits F.linear only if loop_len > block_size)
+      # and no INT8 FC weight has a zero per-channel scale (XNNPACK CPU req).
+      float_fc_hits = {
+          "Inkling2LoopTopKRouter": 0,
+          "Inkling2LoopRelativePositionBias": 0,
+          "Inkling2LoopBlockAttentionResidual": 0,
+      }
+      for sg in fb_model.subgraphs:
+        for op in sg.operators:
+          op_code = fb_model.operatorCodes[op.opcodeIndex]
+          builtin = max(op_code.deprecatedBuiltinCode, op_code.builtinCode)
+          if builtin == qtyping.BuiltinOperator.FULLY_CONNECTED:
+            scope = tfl_flatbuffer_utils.get_op_scope(op, sg.tensors)
+            w_tensor = sg.tensors[op.inputs[1]]
+            for key in float_fc_hits:
+              if key in scope:
+                self.assertEqual(
+                    w_tensor.type,
+                    qtyping.TensorType.FLOAT32,
+                    f"Expected float32 weight for {scope}, got {w_tensor.type}",
+                )
+                float_fc_hits[key] += 1
+            if (
+                w_tensor.type == qtyping.TensorType.INT8
+                and w_tensor.quantization is not None
+                and w_tensor.quantization.scale is not None
+            ):
+              self.assertTrue(
+                  all(s > 0.0 for s in w_tensor.quantization.scale),
+                  f"Zero INT8 scale found in {scope}",
+              )
+      for key, count in float_fc_hits.items():
+        self.assertGreater(
+            count, 0, f"Expected >= 1 float32 FC matching {key}, got 0"
+        )
+      for expected_comp in (
+          "odml.rms_norm",
+          "odml.cache_update",
+          "odml.runtime_bmm",
+          "odml.short_conv_step",
+      ):
+        self.assertGreater(
+            composite_counts.get(expected_comp, 0),
+            0,
+            f"Expected {expected_comp} composites, got {composite_counts}",
+        )
 
 
 if __name__ == "__main__":
