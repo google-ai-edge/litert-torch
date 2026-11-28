@@ -15,6 +15,7 @@
 """Export library for HF integration."""
 
 import contextlib
+import copy
 import dataclasses
 import gc
 import itertools
@@ -79,6 +80,9 @@ class SourceModelArtifacts:
       | weights_loader_lib.WeightsLoader
       | None
   ) = None
+  # Unmutated copy of `model.generation_config` captured before `load_model`
+  # forces `do_sample = False` for deterministic verification.
+  generation_config: transformers.GenerationConfig | None = None
 
 
 @dataclasses.dataclass
@@ -790,6 +794,7 @@ def load_model(
       model = weights_loader_lib.cast_params_(model, model_dtype)
 
   gen_cfg: Any = getattr(model, 'generation_config', None)
+  orig_gen_cfg = copy.deepcopy(gen_cfg) if gen_cfg is not None else None
   if task == ExportTask.TEXT_GENERATION and gen_cfg is not None:
     gen_cfg.cache_implementation = 'static'
     gen_cfg.do_sample = False
@@ -858,6 +863,7 @@ def load_model(
       image_processor=image_processor,
       feature_extractor=feature_extractor,
       weights_loader=weights_loader,
+      generation_config=orig_gen_cfg,
   )
 
 

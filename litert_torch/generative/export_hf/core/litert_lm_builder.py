@@ -15,6 +15,9 @@
 """Litert LM builder for packing exported models."""
 
 import dataclasses
+import logging
+import math
+import numbers
 import os
 import pathlib
 import re
@@ -255,6 +258,160 @@ def _tokenizer_prepends_bos(tokenizer, chat_template=None) -> bool:
     return True
 
 
+_DEFAULT_TOP_P_FALLBACK_K = 50
+
+
+def _parse_valid_top_k(value: Any) -> int | None:
+  if (
+      not isinstance(value, bool)
+      and isinstance(value, numbers.Integral)
+      and int(value) >= 1
+  ):
+    return int(value)
+  return None
+
+
+def _parse_valid_top_p(value: Any) -> float | None:
+  if (
+      not isinstance(value, bool)
+      and isinstance(value, numbers.Real)
+      and math.isfinite(float(value))
+      and 0.0 < float(value) <= 1.0
+  ):
+    return float(value)
+  return None
+
+
+def _parse_valid_temperature(value: Any) -> float | None:
+  if (
+      not isinstance(value, bool)
+      and isinstance(value, numbers.Real)
+      and math.isfinite(float(value))
+      and float(value) >= 0.0
+  ):
+    return float(value)
+  return None
+
+
+def _populate_sampler_params(
+    source_model_artifacts: export_lib.SourceModelArtifacts,
+    export_config: exportable_module.ExportableModuleConfig,
+    gen_config: Any,
+    llm_metadata: llm_metadata_pb2.LlmMetadata,
+) -> None:
+  """Populates `llm_metadata.sampler_params` from CLI flags or `gen_config`."""
+  sampler_top_k = export_config.sampler_top_k
+  sampler_top_p = export_config.sampler_top_p
+  sampler_temperature = export_config.sampler_temperature
+
+  cli_top_k = None
+  if sampler_top_k is not None:
+    cli_top_k = _parse_valid_top_k(sampler_top_k)
+    if cli_top_k is None:
+      raise ValueError(
+          f'sampler_top_k must be an integer >= 1, got {sampler_top_k!r}'
+      )
+
+  cli_top_p = None
+  if sampler_top_p is not None:
+    cli_top_p = _parse_valid_top_p(sampler_top_p)
+    if cli_top_p is None:
+      raise ValueError(
+          f'sampler_top_p must be a float in (0, 1], got {sampler_top_p!r}'
+      )
+
+  cli_temperature = None
+  if sampler_temperature is not None:
+    cli_temperature = _parse_valid_temperature(sampler_temperature)
+    if cli_temperature is None:
+      raise ValueError(
+          'sampler_temperature must be a finite float >= 0, got'
+          f' {sampler_temperature!r}'
+      )
+
+  has_custom_sampler = (
+      cli_top_k is not None
+      or cli_top_p is not None
+      or cli_temperature is not None
+  )
+  orig_gen_cfg = (
+      getattr(source_model_artifacts, 'generation_config', None) or gen_config
+  )
+  raw_do_sample = (
+      getattr(orig_gen_cfg, 'do_sample', False) if orig_gen_cfg else False
+  )
+  do_sample = isinstance(raw_do_sample, bool) and raw_do_sample
+  if not (has_custom_sampler or do_sample):
+    return
+
+  sampler_params = llm_metadata.sampler_params
+  gen_top_k = getattr(orig_gen_cfg, 'top_k', None) if orig_gen_cfg else None
+  gen_top_p = getattr(orig_gen_cfg, 'top_p', None) if orig_gen_cfg else None
+  gen_temp = (
+      getattr(orig_gen_cfg, 'temperature', None) if orig_gen_cfg else None
+  )
+
+  if cli_top_k is not None:
+    final_top_k = cli_top_k
+  elif (
+      not isinstance(gen_top_k, bool)
+      and isinstance(gen_top_k, numbers.Integral)
+      and int(gen_top_k) == 0
+  ):
+    # In HuggingFace `GenerationConfig`, `top_k=0` disables top-k filtering.
+    # Map it to `vocab_size` so `TOP_P` does not silently add a top-k cap.
+    text_cfg = getattr(source_model_artifacts, 'text_model_config', None)
+    model_cfg = getattr(source_model_artifacts, 'model_config', None)
+    vocab_size = getattr(text_cfg, 'vocab_size', None) or getattr(
+        model_cfg, 'vocab_size', None
+    )
+    final_top_k = _parse_valid_top_k(vocab_size)
+  else:
+    final_top_k = _parse_valid_top_k(gen_top_k)
+  final_top_p = (
+      cli_top_p if cli_top_p is not None else _parse_valid_top_p(gen_top_p)
+  )
+  final_temperature = (
+      cli_temperature
+      if cli_temperature is not None
+      else _parse_valid_temperature(gen_temp)
+  )
+
+  if final_top_p is not None:
+    sampler_params.p = final_top_p
+  if final_temperature is not None:
+    sampler_params.temperature = final_temperature
+
+  if final_top_k == 1 or final_temperature == 0.0:
+    sampler_params.type = sampler_params_pb2.SamplerParameters.GREEDY
+    sampler_params.k = 1
+  else:
+    if final_temperature is None:
+      sampler_params.temperature = 1.0
+    if final_top_p is not None:
+      sampler_params.type = sampler_params_pb2.SamplerParameters.TOP_P
+      if final_top_k is not None:
+        sampler_params.k = final_top_k
+      else:
+        logging.warning(
+            'Sampler TOP_P has no valid top_k; defaulting sampler_params.k=%d.',
+            _DEFAULT_TOP_P_FALLBACK_K,
+        )
+        sampler_params.k = _DEFAULT_TOP_P_FALLBACK_K
+    elif final_top_k is not None:
+      sampler_params.type = sampler_params_pb2.SamplerParameters.TOP_K
+      sampler_params.k = final_top_k
+    else:
+      logging.warning(
+          'Sampler has no top_k or top_p; defaulting to TOP_P with'
+          ' k=%d, p=1.0.',
+          _DEFAULT_TOP_P_FALLBACK_K,
+      )
+      sampler_params.type = sampler_params_pb2.SamplerParameters.TOP_P
+      sampler_params.k = _DEFAULT_TOP_P_FALLBACK_K
+      sampler_params.p = 1.0
+
+
 def build_llm_metadata(
     source_model_artifacts: export_lib.SourceModelArtifacts,
     export_config: exportable_module.ExportableModuleConfig,
@@ -349,50 +506,9 @@ def build_llm_metadata(
       tu = llm_metadata.stop_tokens.add()
       tu.token_str = stop_token
 
-    sampler_top_k = export_config.sampler_top_k
-    sampler_top_p = export_config.sampler_top_p
-    sampler_temperature = export_config.sampler_temperature
-
-    has_custom_sampler = (
-        sampler_top_k is not None
-        or sampler_top_p is not None
-        or sampler_temperature is not None
-    )
-
-    if has_custom_sampler or (gen_config and getattr(gen_config, 'do_sample', False)):
-      sampler_params = llm_metadata.sampler_params
-
-      final_top_k = (
-          sampler_top_k
-          if sampler_top_k is not None
-          else (getattr(gen_config, 'top_k', None) if gen_config else None)
-      )
-      final_top_p = (
-          sampler_top_p
-          if sampler_top_p is not None
-          else (getattr(gen_config, 'top_p', None) if gen_config else None)
-      )
-      final_temperature = (
-          sampler_temperature
-          if sampler_temperature is not None
-          else (getattr(gen_config, 'temperature', None) if gen_config else None)
-      )
-
-      if final_top_k is not None:
-        sampler_params.k = final_top_k
-      if final_top_p is not None:
-        sampler_params.p = final_top_p
-      if final_temperature is not None:
-        sampler_params.temperature = final_temperature
-
-      if final_top_k == 1:
-        sampler_params.type = sampler_params_pb2.SamplerParameters.GREEDY
-      elif final_top_p is not None:
-        sampler_params.type = sampler_params_pb2.SamplerParameters.TOP_P
-      elif final_top_k is not None:
-        sampler_params.type = sampler_params_pb2.SamplerParameters.TOP_K
-      else:
-        sampler_params.type = sampler_params_pb2.SamplerParameters.TOP_P
+  _populate_sampler_params(
+      source_model_artifacts, export_config, gen_config, llm_metadata
+  )
 
   if gen_config and getattr(gen_config, 'suppress_tokens', None):
     suppress_tokens = gen_config.suppress_tokens

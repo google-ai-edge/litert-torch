@@ -725,5 +725,132 @@ class BuildLlmMetadataPromptTemplatesTest(parameterized.TestCase):
     self.assertIn("<|im_end|>\n", stop_tokens)
 
 
+class BuildLlmMetadataSamplerParamsTest(parameterized.TestCase):
+
+  def _build_with_sampler(
+      self,
+      *,
+      model_gen_cfg=None,
+      orig_gen_cfg=None,
+      eos_token="</s>",
+      sampler_top_k=None,
+      sampler_top_p=None,
+      sampler_temperature=None,
+      vocab_size=None,
+  ):
+    model = types.SimpleNamespace(generation_config=model_gen_cfg)
+    tokenizer = _FakeTokenizer(
+        bos_token=None,
+        bos_token_id=None,
+        prepends_bos=False,
+        eos_token=eos_token,
+    )
+    source_artifacts = export_lib.SourceModelArtifacts(
+        model=model,  # pyrefly: ignore[bad-argument-type]
+        model_config=types.SimpleNamespace(
+            model_type="generic", vocab_size=vocab_size
+        ),  # pyrefly: ignore[bad-argument-type]
+        text_model_config=types.SimpleNamespace(
+            model_type="generic", vocab_size=vocab_size
+        ),  # pyrefly: ignore[bad-argument-type]
+        tokenizer=tokenizer,  # pyrefly: ignore[bad-argument-type]
+        generation_config=orig_gen_cfg,
+    )
+    export_config = exportable_module.ExportableModuleConfig(
+        model="test-model",
+        sampler_top_k=sampler_top_k,
+        sampler_top_p=sampler_top_p,
+        sampler_temperature=sampler_temperature,
+    )
+    return litert_lm_builder.build_llm_metadata(
+        source_model_artifacts=source_artifacts,
+        export_config=export_config,
+        chat_templates=_EMPTY_CHAT_TEMPLATES,
+        exported_model_artifacts=export_lib.ExportedModelArtifacts(),
+        litert_lm_model_type_override="generic",
+    )
+
+  def test_preserves_unmutated_checkpoint_generation_config_defaults(self):
+    # `load_model` sets `model.generation_config.do_sample = False` in place,
+    # while `SourceModelArtifacts.generation_config` retains the checkpoint's
+    # original `do_sample = True` defaults (even when `stop_tokens` is empty).
+    mutated = types.SimpleNamespace(
+        do_sample=False, top_k=50, top_p=0.95, temperature=0.1
+    )
+    original = types.SimpleNamespace(
+        do_sample=True, top_k=50, top_p=0.95, temperature=0.1
+    )
+    meta = self._build_with_sampler(
+        model_gen_cfg=mutated, orig_gen_cfg=original, eos_token=None
+    )
+    self.assertEmpty(meta.stop_tokens)
+    self.assertEqual(
+        meta.sampler_params.type,
+        type(meta.sampler_params).TOP_P,
+    )
+    self.assertEqual(meta.sampler_params.k, 50)
+    self.assertAlmostEqual(meta.sampler_params.p, 0.95)
+    self.assertAlmostEqual(meta.sampler_params.temperature, 0.1)
+
+  def test_top_p_or_temperature_without_top_k_defaults_k_ge_1(self):
+    meta_p = self._build_with_sampler(sampler_top_p=0.9)
+    self.assertEqual(
+        meta_p.sampler_params.type, type(meta_p.sampler_params).TOP_P
+    )
+    self.assertEqual(meta_p.sampler_params.k, 50)
+    self.assertAlmostEqual(meta_p.sampler_params.p, 0.9)
+    self.assertAlmostEqual(meta_p.sampler_params.temperature, 1.0)
+
+    meta_k = self._build_with_sampler(sampler_top_k=40)
+    self.assertEqual(
+        meta_k.sampler_params.type, type(meta_k.sampler_params).TOP_K
+    )
+    self.assertEqual(meta_k.sampler_params.k, 40)
+    self.assertAlmostEqual(meta_k.sampler_params.temperature, 1.0)
+
+    meta_t = self._build_with_sampler(sampler_temperature=0.4)
+    self.assertEqual(
+        meta_t.sampler_params.type, type(meta_t.sampler_params).TOP_P
+    )
+    self.assertEqual(meta_t.sampler_params.k, 50)
+    self.assertAlmostEqual(meta_t.sampler_params.p, 1.0)
+    self.assertAlmostEqual(meta_t.sampler_params.temperature, 0.4)
+
+    meta_zero_t = self._build_with_sampler(sampler_temperature=0.0)
+    self.assertEqual(
+        meta_zero_t.sampler_params.type, type(meta_zero_t.sampler_params).GREEDY
+    )
+    self.assertEqual(meta_zero_t.sampler_params.k, 1)
+
+  def test_generation_config_top_k_zero_maps_to_vocab_size_or_warns(self):
+    orig = types.SimpleNamespace(
+        do_sample=True, top_k=0, top_p=0.95, temperature=0.7
+    )
+    meta = self._build_with_sampler(orig_gen_cfg=orig, vocab_size=128000)
+    self.assertEqual(meta.sampler_params.type, type(meta.sampler_params).TOP_P)
+    self.assertEqual(meta.sampler_params.k, 128000)
+    self.assertAlmostEqual(meta.sampler_params.p, 0.95)
+    self.assertAlmostEqual(meta.sampler_params.temperature, 0.7)
+
+    with self.assertLogs(level="WARNING") as logs:
+      meta_fallback = self._build_with_sampler(orig_gen_cfg=orig)
+    self.assertEqual(meta_fallback.sampler_params.k, 50)
+    self.assertIn("defaulting sampler_params.k=50", "\n".join(logs.output))
+
+  @parameterized.named_parameters(
+      ("zero_top_k", {"sampler_top_k": 0}),
+      ("neg_top_k", {"sampler_top_k": -3}),
+      ("bool_top_k", {"sampler_top_k": True}),
+      ("zero_top_p", {"sampler_top_p": 0.0}),
+      ("gt1_top_p", {"sampler_top_p": 1.2}),
+      ("bool_top_p", {"sampler_top_p": False}),
+      ("neg_temp", {"sampler_temperature": -0.1}),
+      ("bool_temp", {"sampler_temperature": True}),
+  )
+  def test_invalid_cli_sampler_flags_raise_value_error(self, kwargs):
+    with self.assertRaises(ValueError):
+      self._build_with_sampler(**kwargs)
+
+
 if __name__ == "__main__":
   absltest.main()
