@@ -23,6 +23,7 @@ import json
 import os
 from typing import Any, cast
 
+from absl import logging
 import huggingface_hub
 from litert_torch import fx_infra
 from litert_torch import progress
@@ -421,20 +422,81 @@ def _load_hf_config(
 
 
 def _load_tokenizer(model_path: str, trust_remote_code: bool) -> Any:
-  """Loads an HF tokenizer, falling back to `tokenizer.json` for custom archs."""
+  """Loads an HF tokenizer, falling back to `tokenizer-compat/` or `tokenizer.json`.
+
+  Some checkpoints keep a remote-code tokenizer at the top level and a standard
+  HF tokenizer under `tokenizer-compat/`. The fallbacks only run for local
+  only run for local directories when `AutoTokenizer` fails on `model_path`;
+  each one logs a warning, and if all of them fail the original error is
+  re-raised.
+
+  Args:
+    model_path: HF hub id or local checkpoint directory.
+    trust_remote_code: Passed through to `AutoTokenizer.from_pretrained`.
+
+  Returns:
+    The loaded tokenizer.
+  """
+  compat_dir = os.path.join(model_path, 'tokenizer-compat')
+  has_compat = os.path.isdir(model_path) and os.path.isdir(compat_dir)
   try:
-    return transformers.AutoTokenizer.from_pretrained(
+    tokenizer = transformers.AutoTokenizer.from_pretrained(
         model_path, trust_remote_code=trust_remote_code
     )
-  except Exception:  # pylint: disable=broad-exception-caught
-    tokenizer_json = (
-        os.path.join(model_path, 'tokenizer.json')
-        if os.path.isdir(model_path)
-        else ''
-    )
-    if not tokenizer_json or not os.path.exists(tokenizer_json):
+  except Exception as root_error:  # pylint: disable=broad-exception-caught
+    if not os.path.isdir(model_path):
       raise
-    return transformers.PreTrainedTokenizerFast(tokenizer_file=tokenizer_json)
+    if has_compat:
+      try:
+        tokenizer = transformers.AutoTokenizer.from_pretrained(
+            compat_dir, trust_remote_code=trust_remote_code
+        )
+        logging.warning(
+            'AutoTokenizer failed on %s (%r); using the tokenizer in %s.',
+            model_path,
+            root_error,
+            compat_dir,
+        )
+        return tokenizer
+      except (OSError, ValueError, KeyError, ImportError, TypeError) as e:
+        compat_json = os.path.join(compat_dir, 'tokenizer.json')
+        if os.path.exists(compat_json):
+          logging.warning(
+              'AutoTokenizer failed on %s (%r) and %s (%r); loading %s as a'
+              ' bare PreTrainedTokenizerFast (special tokens and chat template'
+              ' from tokenizer_config.json are not applied).',
+              model_path,
+              root_error,
+              compat_dir,
+              e,
+              compat_json,
+          )
+          return transformers.PreTrainedTokenizerFast(
+              tokenizer_file=compat_json
+          )
+        logging.warning('AutoTokenizer also failed on %s: %r', compat_dir, e)
+    tokenizer_json = os.path.join(model_path, 'tokenizer.json')
+    if os.path.exists(tokenizer_json):
+      logging.warning(
+          'AutoTokenizer failed on %s (%r); loading %s as a bare'
+          ' PreTrainedTokenizerFast.',
+          model_path,
+          root_error,
+          tokenizer_json,
+      )
+      return transformers.PreTrainedTokenizerFast(tokenizer_file=tokenizer_json)
+    raise
+  if has_compat:
+    logging.warning(
+        'Loaded the tokenizer from %s (trust_remote_code=%s), which also has'
+        ' %s. The exported tokenizer may differ from the standard HF tokenizer'
+        ' in %s; export with trust_remote_code=False to use it.',
+        model_path,
+        trust_remote_code,
+        compat_dir,
+        compat_dir,
+    )
+  return tokenizer
 
 
 def _instantiate_hf_model_from_config(

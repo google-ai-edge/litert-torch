@@ -196,6 +196,118 @@ class ExportLibTest(parameterized.TestCase):
     self.assertEqual(result_config["pre_tokenizer"]["type"], "Metaspace")
     self.assertEqual(result_config["decoder"]["type"], "Metaspace")
 
+  def _write_tokenizer_json(self, directory):
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, "tokenizer.json")
+    with open(path, "w") as f:
+      json.dump({"version": "1.0"}, f)
+    return path
+
+  def test_load_tokenizer_root_success_does_not_look_at_fallbacks(self):
+    self._write_tokenizer_json(os.path.join(self.test_dir, "tokenizer-compat"))
+    sentinel = object()
+    with mock.patch.object(
+        export_lib.transformers.AutoTokenizer,
+        "from_pretrained",
+        return_value=sentinel,
+    ) as mock_from_pretrained, mock.patch.object(
+        export_lib.transformers, "PreTrainedTokenizerFast"
+    ) as mock_fast:
+      tok = export_lib._load_tokenizer(self.test_dir, trust_remote_code=False)
+
+    self.assertIs(tok, sentinel)
+    mock_from_pretrained.assert_called_once_with(
+        self.test_dir, trust_remote_code=False
+    )
+    mock_fast.assert_not_called()
+
+  def test_load_tokenizer_falls_back_to_tokenizer_compat(self):
+    compat_dir = os.path.join(self.test_dir, "tokenizer-compat")
+    self._write_tokenizer_json(compat_dir)
+
+    sentinel = object()
+    with mock.patch.object(
+        export_lib.transformers.AutoTokenizer,
+        "from_pretrained",
+        side_effect=[ValueError("requires trust_remote_code"), sentinel],
+    ) as mock_from_pretrained:
+      tok = export_lib._load_tokenizer(self.test_dir, trust_remote_code=False)
+
+    self.assertIs(tok, sentinel)
+    self.assertEqual(mock_from_pretrained.call_count, 2)
+    self.assertEqual(mock_from_pretrained.call_args_list[1].args[0], compat_dir)
+
+  def test_load_tokenizer_falls_back_to_tokenizer_compat_json(self):
+    compat_json = self._write_tokenizer_json(
+        os.path.join(self.test_dir, "tokenizer-compat")
+    )
+    self._write_tokenizer_json(self.test_dir)
+    sentinel = object()
+    with mock.patch.object(
+        export_lib.transformers.AutoTokenizer,
+        "from_pretrained",
+        side_effect=[
+            ValueError("requires trust_remote_code"),
+            OSError("compat config"),
+        ],
+    ), mock.patch.object(
+        export_lib.transformers,
+        "PreTrainedTokenizerFast",
+        return_value=sentinel,
+    ) as mock_fast:
+      tok = export_lib._load_tokenizer(self.test_dir, trust_remote_code=False)
+
+    self.assertIs(tok, sentinel)
+    mock_fast.assert_called_once_with(tokenizer_file=compat_json)
+
+  def test_load_tokenizer_falls_back_to_root_tokenizer_json(self):
+    os.makedirs(os.path.join(self.test_dir, "tokenizer-compat"))
+    root_json = self._write_tokenizer_json(self.test_dir)
+    sentinel = object()
+    with mock.patch.object(
+        export_lib.transformers.AutoTokenizer,
+        "from_pretrained",
+        side_effect=[
+            ValueError("requires trust_remote_code"),
+            OSError("compat config"),
+        ],
+    ), mock.patch.object(
+        export_lib.transformers,
+        "PreTrainedTokenizerFast",
+        return_value=sentinel,
+    ) as mock_fast:
+      tok = export_lib._load_tokenizer(self.test_dir, trust_remote_code=False)
+
+    self.assertIs(tok, sentinel)
+    mock_fast.assert_called_once_with(tokenizer_file=root_json)
+
+  def test_load_tokenizer_reraises_original_error_when_all_fallbacks_fail(
+      self,
+  ):
+    os.makedirs(os.path.join(self.test_dir, "tokenizer-compat"))
+    with mock.patch.object(
+        export_lib.transformers.AutoTokenizer,
+        "from_pretrained",
+        side_effect=[
+            ValueError("requires trust_remote_code"),
+            OSError("compat config"),
+        ],
+    ):
+      with self.assertRaisesRegex(ValueError, "requires trust_remote_code"):
+        export_lib._load_tokenizer(self.test_dir, trust_remote_code=False)
+
+  def test_load_tokenizer_hub_id_reraises_without_fallback(self):
+    with mock.patch.object(
+        export_lib.transformers.AutoTokenizer,
+        "from_pretrained",
+        side_effect=ValueError("requires trust_remote_code"),
+    ) as mock_from_pretrained:
+      with self.assertRaisesRegex(ValueError, "requires trust_remote_code"):
+        export_lib._load_tokenizer(
+            "org/does-not-exist-locally", trust_remote_code=False
+        )
+    mock_from_pretrained.assert_called_once()
+
   def test_asr_export_config_rules(self):
     config = export_lib.exportable_module_config.ExportableModuleConfig(
         model="dummy_asr_model",
