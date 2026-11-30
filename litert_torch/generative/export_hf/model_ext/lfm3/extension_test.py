@@ -14,6 +14,7 @@
 # ==============================================================================
 """Hermetic unit tests for `litert_torch.generative.export_hf.model_ext.lfm3`."""
 
+from collections.abc import Mapping
 import copy
 import json
 import pathlib
@@ -31,6 +32,7 @@ from torch import nn
 import transformers
 
 from absl.testing import absltest as googletest
+from absl.testing import parameterized
 from litert_lm_builder.runtime.proto import llm_metadata_pb2
 
 
@@ -130,6 +132,7 @@ def _build_causal_mask_slice(
 
 class Lfm3ExtensionTest(
     ext_testing.ModelExtensionTestMixin,
+    parameterized.TestCase,
     googletest.TestCase,
 ):
   extension_cls = lfm3_extension.Lfm3Extension
@@ -176,18 +179,105 @@ class Lfm3ExtensionTest(
         )
 
     # Also verify uncached `Lfm3LiteRTShortConv` with `use_short_conv_composite`
-    # (`conv_L_cache = 4`) matches eager `Lfm3ShortConv` with channels-last
+    # (`conv_L_cache = 7`) matches eager `Lfm3ShortConv` with channels-last
     # `[batch, L - 1, hidden_size]` state.
-    cfg4 = TinyLfm3Config(conv_L_cache=4, conv_bias=True)
-    ref_conv4 = Lfm3ShortConv(cfg4, layer_idx=0).eval()
-    lrt_conv4 = lfm3_extension.Lfm3LiteRTShortConv(
-        copy.deepcopy(ref_conv4), use_short_conv_composite=True
+    cfg7 = TinyLfm3Config(conv_L_cache=7, conv_bias=True)
+    ref_conv7 = Lfm3ShortConv(cfg7, layer_idx=0).eval()
+    lrt_conv7 = lfm3_extension.Lfm3LiteRTShortConv(
+        copy.deepcopy(ref_conv7), use_short_conv_composite=True
     ).eval()
-    x4 = torch.randn(1, 5, cfg4.hidden_size)
+    x7 = torch.randn(1, 9, cfg7.hidden_size)
     with torch.no_grad():
       torch.testing.assert_close(
-          lrt_conv4(x4), ref_conv4(x4), atol=1e-4, rtol=1e-4
+          lrt_conv7(x7), ref_conv7(x7), atol=1e-4, rtol=1e-4
       )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='without_conv_bias', conv_bias=False),
+      dict(testcase_name='with_conv_bias', conv_bias=True),
+  )
+  def test_patch_numerical_parity_with_apply_gpu_composites(
+      self, conv_bias: bool
+  ):
+    cfg_cls = ext_testing.exportable_module_config.ExportableModuleConfig
+    export_cfg = cfg_cls(
+        model='dummy',
+        externalize_embedder=False,
+        apply_gpu_composites=True,
+    )
+    self.assertTrue(export_cfg.fuse_gate_up)
+    self.assertTrue(export_cfg.fuse_qkv)
+    self.assertTrue(export_cfg.use_swiglu_composite)
+    self.assertTrue(export_cfg.use_qkv_norm_rope_composite)
+    self.assertTrue(export_cfg.use_short_conv_composite)
+    self.assertTrue(export_cfg.use_sdpa_composite)
+    model = _make_tiny_model(conv_bias=conv_bias)
+    input_ids = torch.tensor([[2, 5, 11, 19, 23, 61, 61]], dtype=torch.long)
+    padding_mask = torch.tensor([[1, 1, 1, 1, 1, 0, 0]], dtype=torch.long)
+    self.assert_patch_numerical_parity(
+        model=model,
+        sample_kwargs={
+            'input_ids': input_ids,
+            'attention_mask': padding_mask,
+        },
+        export_config=export_cfg,
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='default_gpu_composites',
+          ring_size=None,
+          fused_cache=False,
+      ),
+      dict(
+          testcase_name='ring_buffer_and_fused_sdpa_cache',
+          ring_size=32,
+          fused_cache=True,
+      ),
+  )
+  def test_tiny_prefill_decode_torch_export_apply_gpu_composites(
+      self, ring_size: int | None, fused_cache: bool
+  ):
+    cfg_cls = ext_testing.exportable_module_config.ExportableModuleConfig
+    model = _make_tiny_model()
+    export_cfg = cfg_cls(
+        model='dummy',
+        prefill_lengths=[8],
+        cache_length=32,
+        cache_lengths=[32],
+        externalize_embedder=False,
+        apply_gpu_composites=True,
+        sliding_window_ring_buffer_size=ring_size,
+        use_fused_sdpa_cache_update=fused_cache,
+    )
+    programs = self.assert_tiny_prefill_decode_torch_export(
+        model=model,
+        model_config=model.config,
+        export_config=export_cfg,
+    )
+    self.assertIn('prefill_8', programs)
+    self.assertIn('decode', programs)
+    decode_graph = str(programs['decode'].graph)
+    self.assertIn('odml.qkv_norm_rope', decode_graph)
+    self.assertIn('odml.short_conv_step', decode_graph)
+    self.assertIn('odml.swiglu', decode_graph)
+
+  def test_v2_weights_resolvable_with_apply_gpu_composites(self):
+    cfg_cls = ext_testing.exportable_module_config.ExportableModuleConfig
+    v2_cfg = cfg_cls(
+        model='dummy',
+        externalize_embedder=False,
+        apply_gpu_composites=True,
+    )
+    resolved = self.assert_v2_weights_resolvable(
+        model=_make_tiny_model(),
+        export_config=v2_cfg,
+    )
+    self.assertTrue(any('gate_up_proj.weight' in name for name in resolved))
+    self.assertTrue(any('qkv_proj.weight' in name for name in resolved))
+    self.assertTrue(any('q_norm.weight' in name for name in resolved))
 
   def test_tiny_prefill_decode_torch_export(self):
     cfg_cls = ext_testing.exportable_module_config.ExportableModuleConfig
@@ -366,54 +456,42 @@ class Lfm3ExtensionTest(
               rtol=1e-4,
           )
 
-  def test_unsupported_flags_rejected_cleanly(self):
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='split_cache',
+          conv_l_cache=7,
+          export_kwargs=dict(apply_gpu_composites=False, split_cache=True),
+          expected_substr='split_cache',
+      ),
+      dict(
+          testcase_name='short_conv_below_min_taps',
+          conv_l_cache=1,
+          export_kwargs=dict(
+              apply_gpu_composites=False, use_short_conv_composite=True
+          ),
+          expected_substr='conv_L_cache',
+      ),
+  )
+  def test_unsupported_flags_rejected_cleanly(
+      self,
+      conv_l_cache: int,
+      export_kwargs: Mapping[str, Any],
+      expected_substr: str,
+  ):
     ext = self.get_extension()
-    cfg = TinyLfm3Config(conv_L_cache=7)
     cfg_cls = ext_testing.exportable_module_config.ExportableModuleConfig
-    for export_cfg, expected_substr in (
-        (
-            cfg_cls(
-                model='dummy', apply_gpu_composites=False, split_cache=True
-            ),
-            'split_cache',
-        ),
-        (
-            cfg_cls(
-                model='dummy',
-                apply_gpu_composites=False,
-                use_qkv_norm_rope_composite=True,
-            ),
-            'use_qkv_norm_rope_composite',
-        ),
-        (
-            cfg_cls(
-                model='dummy',
-                apply_gpu_composites=True,
-                use_sdpa_composite=False,
-                use_short_conv_composite=False,
-            ),
-            'apply_gpu_composites',
-        ),
-        (
-            cfg_cls(
-                model='dummy',
-                apply_gpu_composites=False,
-                use_short_conv_composite=True,
-            ),
-            'use_short_conv_composite',
-        ),
-        (
-            cfg_cls(
-                model='dummy',
-                apply_gpu_composites=False,
-                use_sdpa_composite=True,
-            ),
-            'use_sdpa_composite',
-        ),
-    ):
-      with self.subTest(expected_substr=expected_substr):
-        with self.assertRaisesRegex(ValueError, expected_substr):
-          ext.update_export_config(export_cfg, cfg)
+    export_cfg = cfg_cls(model='dummy', **export_kwargs)
+    with self.assertRaisesRegex(ValueError, expected_substr):
+      ext.update_export_config(
+          export_cfg, TinyLfm3Config(conv_L_cache=conv_l_cache)
+      )
+
+  def test_update_export_config_accepts_apply_gpu_composites(self):
+    ext = self.get_extension()
+    cfg_cls = ext_testing.exportable_module_config.ExportableModuleConfig
+    gpu_cfg = cfg_cls(model='dummy', apply_gpu_composites=True)
+    updated = ext.update_export_config(gpu_cfg, TinyLfm3Config(conv_L_cache=7))
+    self.assertIs(updated, gpu_cfg)
 
   def test_3d_sdpa_decode_gating_and_past_key_value_forwarding(self):
     """Verifies 3D `gpu_sdpa` decode gating and `past_key_value` forwarding."""
@@ -492,6 +570,8 @@ class Lfm3ExtensionTest(
         '{{- bos_token -}}\n'
         '{%- set preserve_thinking = preserve_thinking | default(false) -%}\n'
         '{%- set enable_thinking = enable_thinking | default(true) -%}\n'
+        '{%- if enable_thinking -%}<think>\n{%- endif -%}\n'
+        '<tool_call><function=foo></function></tool_call>\n'
     )
     meta = llm_metadata_pb2.LlmMetadata()
     meta.jinja_prompt_template = raw_jinja
@@ -510,8 +590,40 @@ class Lfm3ExtensionTest(
         'preserve_thinking = preserve_thinking | default(true)',
         updated.jinja_prompt_template,
     )
+    self.assertTrue(updated.supports_thinking)
+    self.assertTrue(updated.supports_function_calling)
+    self.assertEqual(updated.tool_call_config.fence_start, '<tool_call>')
+    self.assertEqual(updated.tool_call_config.fence_end, '</tool_call>')
     self.assertLen(updated.stop_tokens, 1)
     self.assertEqual(list(updated.stop_tokens[0].token_ids.ids), [124900])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='cpu_gpu',
+          target='cpu_gpu',
+          expected_recipe='dynamic_wi4b32_afp32',
+      ),
+      dict(
+          testcase_name='npu',
+          target='npu:qualcomm',
+          expected_recipe='dynamic_wi8_afp32',
+      ),
+  )
+  def test_get_export_defaults(self, target: str, expected_recipe: str):
+    ext = self.get_extension()
+    defaults = ext.get_export_defaults(
+        TinyLfm3Config().to_dict(), target=target
+    )
+    if defaults is None:
+      self.fail('Expected non-None ExportDefaults for Lfm3Extension.')
+    self.assertEqual(defaults.task, extension.ExportTask.TEXT_GENERATION)
+    self.assertEqual(
+        defaults.export_kwargs['quantization_recipe'], expected_recipe
+    )
+    self.assertNotIn('apply_gpu_composites', defaults.export_kwargs)
+    self.assertTrue(defaults.export_kwargs['use_jinja_template'])
+    self.assertFalse(defaults.export_kwargs['externalize_embedder'])
+    self.assertFalse(defaults.export_kwargs['single_token_embedder'])
 
   def test_config_stays_clean_and_from_pretrained_overrides_generation_config(
       self,

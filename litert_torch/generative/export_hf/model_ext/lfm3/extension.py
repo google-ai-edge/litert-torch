@@ -26,30 +26,38 @@ attention architecture combining:
   `post_ffn_norm`), Q/K head RMSNorm (`q_norm`, `k_norm`), a per-head sigmoid
   attention output gate (`gate_proj`), and SwiGLU MLPs (`w1`, `w3`, `w2`).
 
-Why `--apply_gpu_composites` must remain `False` on `LFM3-1.7B`:
-  Enabling `apply_gpu_composites=True` switches GPU state buffers from ping-pong
-  buffers (`kPingPong`) to in-place GPU composites (`kGpuOptimizedInplace`),
-  which requires every state buffer to be updated by a GPU composite kernel.
-  ML Drift's `odml.short_conv_step` kernel currently accepts `conv_L_cache` in
-  `[2, 4]`, whereas `LFM3-1.7B` uses `conv_L_cache = 7`. Keeping
-  `apply_gpu_composites=False` runs the graph cleanly on GPU via ping-pong state
-  buffers while still enabling all stateless operator fusions and HLFB
-  composites:
-  - `--fuse_gate_up=True` + `--use_swiglu_composite=True` (`gate_up_proj` +
+GPU composite support (`--apply_gpu_composites=True`):
+  Setting `--apply_gpu_composites=True` automatically enables the full GPU
+  composite stack without specifying individual fusion/composite flags:
+  - `fuse_gate_up=True` + `use_swiglu_composite=True` (`gate_up_proj` +
     `odml.swiglu`),
-  - `--fuse_qkv=True` (`qkv_proj`),
-  - `--use_rope_composite=True` (`odml.rope`, whose `SplitRoPEConcat` GPU kernel
-    implements the exact same zero-tail partial rotation as
-    `Lfm3RotaryEmbedding`),
+  - `fuse_qkv=True` + `use_qkv_norm_rope_composite=True` (`qkv_proj` +
+    `odml.qkv_norm_rope`, which natively supports both full RoPE on
+    `sliding_attention` and zero-tail `proportion=0.5` RoPE on
+    `full_attention` without weight permutation),
+  - `use_short_conv_composite=True` (channels-last `odml.short_conv_step`),
+  - `use_sdpa_composite=True` + `use_bool_mask=True` +
+    `enable_gpu_dynamic_cache=True` (`odml.sdpa_transposed` +
+    `odml.cache_update`, plus optional `--sliding_window_ring_buffer_size` /
+    `--use_fused_sdpa_cache_update`),
   - `odml.rms_norm` HLFB composites across all layer and Q/K RMSNorms.
+
+  Note on runtime compatibility: on CPU, `odml.short_conv_step` runs its
+  embedded decomposition for any `conv_L_cache >= 2`. On GPU, ML Drift's
+  `ShortConvStep` kernel supports `conv_L_cache` in `[2, 8]` (covering
+  `LFM3-1.7B`'s `conv_L_cache = 7`). For ping-pong GPU execution without
+  in-place state composites, pass `--apply_gpu_composites=False` with
+  `--fuse_gate_up=True --use_swiglu_composite=True --fuse_qkv=True
+  --use_rope_composite=True`.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import contextlib
 import importlib
 import re
 from typing import Any
 
+from litert_torch.generative.export_hf.experimental.composites import qkv_norm_rope as qkv_norm_rope_composite
 from litert_torch.generative.export_hf.experimental.composites import rope as rope_composite
 from litert_torch.generative.export_hf.experimental.composites import short_conv as short_conv_composite
 from litert_torch.generative.export_hf.experimental.composites import swiglu as swiglu_composite
@@ -346,15 +354,57 @@ class Lfm3LiteRTShortConv(nn.Module):
     return self.out_proj(y)
 
 
+def _resolve_position_ids(
+    position_ids: torch.Tensor | None,
+    kwargs: Mapping[str, Any],
+    seq_len: int,
+    device: torch.device,
+) -> torch.Tensor:
+  """Resolves token position IDs for RoPE composites.
+
+  Args:
+    position_ids: Explicit position ID tensor, or None to fall back to
+      `kwargs['position_ids']` or sequential positions `0..seq_len - 1`.
+    kwargs: Additional forward keyword arguments that may contain
+      `'position_ids'`.
+    seq_len: Sequence length used when synthesizing sequential positions.
+    device: Device on which to allocate fallback position IDs.
+
+  Returns:
+    Position ID tensor matching the active sequence length.
+  """
+  if position_ids is not None:
+    return position_ids
+  kw_position_ids = kwargs.get('position_ids')
+  if kw_position_ids is not None:
+    return kw_position_ids
+  return torch.arange(seq_len, device=device).unsqueeze(0)
+
+
 class FusedLfm3Attention(nn.Module):
-  """LFM3 grouped-query attention with QKV fusion and `odml.rope` composite."""
+  """LFM3 grouped-query attention with QKV fusion and RoPE/QK-norm composites."""
 
   def __init__(
       self,
       original_attn: Any,
       fuse_qkv: bool = False,
       use_rope_composite: bool = False,
+      use_qkv_norm_rope_composite: bool = False,
   ):
+    """Initializes the instance.
+
+    Args:
+      original_attn: Source `Lfm3Attention` module whose weights and config are
+        wrapped or fused.
+      fuse_qkv: Whether to concatenate `q_proj`, `k_proj`, and `v_proj` into a
+        single `qkv_proj` linear layer. Always enabled when
+        `use_qkv_norm_rope_composite` is True.
+      use_rope_composite: Whether to emit standalone `odml.rope` HLFB composites
+        when `use_qkv_norm_rope_composite` is False.
+      use_qkv_norm_rope_composite: Whether to emit the fused
+        `odml.qkv_norm_rope` HLFB composite covering QKV split, Q/K RMSNorm, and
+        full or partial RoPE.
+    """
     super().__init__()
     self.config: Any = original_attn.config
     self.layer_idx = int(original_attn.layer_idx)
@@ -386,26 +436,27 @@ class FusedLfm3Attention(nn.Module):
     self.sliding_window = getattr(original_attn, 'sliding_window', None)
 
     rope_params = self.config.rope_parameters[self.layer_type]
-    if (
-        rope_params.get('rope_type', 'default') != 'default'
-        and use_rope_composite
+    if rope_params.get('rope_type', 'default') != 'default' and (
+        use_rope_composite or use_qkv_norm_rope_composite
     ):
       raise ValueError(
-          f'odml.rope composite supports only default RoPE, got '
-          f"{rope_params.get('rope_type')!r} on layer {self.layer_idx}."
+          'odml.rope / odml.qkv_norm_rope composites support only default '
+          f"RoPE, got {rope_params.get('rope_type')!r} on layer "
+          f'{self.layer_idx}.'
       )
     self.rope_theta = float(rope_params['rope_theta'])
     self.partial_rotary_factor = float(
         rope_params.get('partial_rotary_factor', 1.0)
     )
 
-    self.fuse_qkv = fuse_qkv
-    self.use_rope_composite = use_rope_composite
+    self.use_qkv_norm_rope_composite = bool(use_qkv_norm_rope_composite)
+    self.fuse_qkv = bool(fuse_qkv or use_qkv_norm_rope_composite)
+    self.use_rope_composite = bool(use_rope_composite)
     self.q_size = self.num_heads * self.head_dim
     self.k_size = self.num_key_value_heads * self.head_dim
     self.v_size = self.num_key_value_heads * self.head_dim
 
-    if fuse_qkv:
+    if self.fuse_qkv:
       q_w: torch.Tensor = original_attn.q_proj.weight
       k_w: torch.Tensor = original_attn.k_proj.weight
       v_w: torch.Tensor = original_attn.v_proj.weight
@@ -443,45 +494,61 @@ class FusedLfm3Attention(nn.Module):
     hidden_shape_q = (*input_shape, self.num_heads, self.head_dim)
     hidden_shape_kv = (*input_shape, self.num_key_value_heads, self.head_dim)
 
-    if self.fuse_qkv:
+    if self.use_qkv_norm_rope_composite:
+      pos_ids = _resolve_position_ids(
+          position_ids, kwargs, hidden_states.shape[1], hidden_states.device
+      )
       qkv = self.qkv_proj(hidden_states)
-      q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
+      query_states, key_states, value_states = (
+          qkv_norm_rope_composite.apply_qkv_norm_rope(
+              qkv,
+              pos_ids,
+              self.q_norm.weight,
+              self.k_norm.weight,
+              num_heads=self.num_heads,
+              num_kv_heads=self.num_key_value_heads,
+              head_dim=self.head_dim,
+              base=self.rope_theta,
+              eps=self.q_norm.variance_epsilon,
+              proportion=self.partial_rotary_factor,
+          )
+      )
     else:
-      q = self.q_proj(hidden_states)
-      k = self.k_proj(hidden_states)
-      v = self.v_proj(hidden_states)
+      if self.fuse_qkv:
+        qkv = self.qkv_proj(hidden_states)
+        q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
+      else:
+        q = self.q_proj(hidden_states)
+        k = self.k_proj(hidden_states)
+        v = self.v_proj(hidden_states)
 
-    query_states = self.q_norm(q.view(*hidden_shape_q)).transpose(1, 2)
-    key_states = self.k_norm(k.view(*hidden_shape_kv)).transpose(1, 2)
-    value_states = v.view(*hidden_shape_kv).transpose(1, 2)
+      query_states = self.q_norm(q.view(*hidden_shape_q)).transpose(1, 2)
+      key_states = self.k_norm(k.view(*hidden_shape_kv)).transpose(1, 2)
+      value_states = v.view(*hidden_shape_kv).transpose(1, 2)
 
-    if self.use_rope_composite:
-      pos_ids = position_ids
-      if pos_ids is None:
-        pos_ids = kwargs.get('position_ids')
-      if pos_ids is None:
-        pos_ids = torch.arange(
-            hidden_states.shape[1], device=hidden_states.device
-        ).unsqueeze(0)
-      query_states = rope_composite.apply_mldrift_compatible_rope(
-          query_states,
-          pos_ids,
-          base=self.rope_theta,
-          head_dim=self.head_dim,
-          proportion=self.partial_rotary_factor,
-      )
-      key_states = rope_composite.apply_mldrift_compatible_rope(
-          key_states,
-          pos_ids,
-          base=self.rope_theta,
-          head_dim=self.head_dim,
-          proportion=self.partial_rotary_factor,
-      )
-    elif position_embeddings is not None:
-      cos, sin = position_embeddings
-      query_states, key_states = _apply_rotary_pos_emb(
-          query_states, key_states, cos, sin
-      )
+      if self.use_rope_composite:
+        pos_ids = _resolve_position_ids(
+            position_ids, kwargs, hidden_states.shape[1], hidden_states.device
+        )
+        query_states = rope_composite.apply_mldrift_compatible_rope(
+            query_states,
+            pos_ids,
+            base=self.rope_theta,
+            head_dim=self.head_dim,
+            proportion=self.partial_rotary_factor,
+        )
+        key_states = rope_composite.apply_mldrift_compatible_rope(
+            key_states,
+            pos_ids,
+            base=self.rope_theta,
+            head_dim=self.head_dim,
+            proportion=self.partial_rotary_factor,
+        )
+      elif position_embeddings is not None:
+        cos, sin = position_embeddings
+        query_states, key_states = _apply_rotary_pos_emb(
+            query_states, key_states, cos, sin
+        )
 
     if past_key_values is not None:
       key_states, value_states = past_key_values.update(
@@ -1281,7 +1348,12 @@ class Lfm3Extension(extension.ModelExtension):
       ),
   )
 
-  def get_export_defaults(self, config_dict, task=None, target='cpu_gpu'):
+  def get_export_defaults(
+      self,
+      config_dict: Mapping[str, Any],
+      task: str | None = None,
+      target: str = 'cpu_gpu',
+  ) -> extension.ExportDefaults:
     """Returns default `TEXT_GENERATION` export settings for LFM3."""
     del config_dict, task
     is_npu = str(target or '').startswith('npu')
@@ -1291,11 +1363,6 @@ class Lfm3Extension(extension.ModelExtension):
             'quantization_recipe': (
                 'dynamic_wi8_afp32' if is_npu else 'dynamic_wi4b32_afp32'
             ),
-            'fuse_gate_up': True,
-            'use_swiglu_composite': True,
-            'fuse_qkv': True,
-            'use_rope_composite': True,
-            'apply_gpu_composites': False,
             'use_jinja_template': True,
             'externalize_embedder': False,
             'single_token_embedder': False,
@@ -1358,31 +1425,11 @@ class Lfm3Extension(extension.ModelExtension):
       )
     if (
         getattr(export_config, 'use_short_conv_composite', False)
-        and conv_cache > 4
+        and conv_cache < 2
     ):
       raise ValueError(
-          'Lfm3Extension does not support use_short_conv_composite=True when '
-          f'conv_L_cache={conv_cache} > 4 (ML Drift ShortConvStep supports '
-          'conv_L_cache in [2, 4]).'
-      )
-    if getattr(export_config, 'use_sdpa_composite', False) and conv_cache > 4:
-      raise ValueError(
-          'Lfm3Extension does not support use_sdpa_composite=True when '
-          f'conv_L_cache={conv_cache} > 4 (use_sdpa_composite enables in-place '
-          'GPU cache composites across all state layers, while ML Drift '
-          'ShortConvStep supports conv_L_cache in [2, 4]).'
-      )
-    if getattr(export_config, 'apply_gpu_composites', False) and conv_cache > 4:
-      raise ValueError(
-          'Lfm3Extension does not support apply_gpu_composites=True when '
-          f'conv_L_cache={conv_cache} > 4 (ML Drift ShortConvStep supports '
-          'conv_L_cache in [2, 4]; set apply_gpu_composites=False).'
-      )
-    if getattr(export_config, 'use_qkv_norm_rope_composite', False):
-      raise ValueError(
-          'Lfm3Extension does not support use_qkv_norm_rope_composite=True '
-          '(full_attention layers use partial_rotary_factor < 1.0; use '
-          'fuse_qkv=True + use_rope_composite=True instead).'
+          'Lfm3Extension requires conv_L_cache >= 2 for '
+          f'use_short_conv_composite=True, got conv_L_cache={conv_cache}.'
       )
     return export_config
 
@@ -1396,6 +1443,9 @@ class Lfm3Extension(extension.ModelExtension):
     use_swiglu = bool(getattr(export_config, 'use_swiglu_composite', False))
     fuse_qkv = bool(getattr(export_config, 'fuse_qkv', False))
     use_rope = bool(getattr(export_config, 'use_rope_composite', False))
+    use_qkv_norm_rope = bool(
+        getattr(export_config, 'use_qkv_norm_rope_composite', False)
+    )
     use_short_conv = bool(
         getattr(export_config, 'use_short_conv_composite', False)
     )
@@ -1411,7 +1461,8 @@ class Lfm3Extension(extension.ModelExtension):
         if cls not in replaced_class_forwards:
           replaced_class_forwards[cls] = cls.forward
           cls.forward = _make_patched_lfm3_model_forward(
-              cls.forward, use_rope_composite=use_rope
+              cls.forward,
+              use_rope_composite=use_rope or use_qkv_norm_rope,
           )
 
       if _is_lfm3_decoder_layer(parent):
@@ -1434,8 +1485,9 @@ class Lfm3Extension(extension.ModelExtension):
               child_name,
               FusedLfm3Attention(
                   child,
-                  fuse_qkv=fuse_qkv,
+                  fuse_qkv=fuse_qkv or use_qkv_norm_rope,
                   use_rope_composite=use_rope,
+                  use_qkv_norm_rope_composite=use_qkv_norm_rope,
               ),
           )
           replaced_children.append((parent, child_name, child))
@@ -1474,10 +1526,26 @@ class Lfm3Extension(extension.ModelExtension):
       llm_metadata: Any,
   ) -> Any:
     del export_config, exported_model_artifacts
-    if getattr(llm_metadata, 'jinja_prompt_template', ''):
-      llm_metadata.jinja_prompt_template = history_stable_template(
-          llm_metadata.jinja_prompt_template
-      )
+    template = getattr(llm_metadata, 'jinja_prompt_template', '')
+    if template:
+      template = history_stable_template(template)
+      llm_metadata.jinja_prompt_template = template
+      if '<think>' in template and hasattr(llm_metadata, 'supports_thinking'):
+        llm_metadata.supports_thinking = True
+      if '<tool_call>' in template:
+        if hasattr(llm_metadata, 'supports_function_calling'):
+          llm_metadata.supports_function_calling = True
+        if hasattr(llm_metadata, 'tool_call_config') and not (
+            llm_metadata.HasField('tool_call_config')
+        ):
+          llm_metadata.tool_call_config.fence_start = '<tool_call>'
+          llm_metadata.tool_call_config.fence_end = '</tool_call>'
+          llm_metadata.tool_call_config.regex_syntax.tool_call_regex = (
+              r'(?s)<function=([^>]+)>(.*?)</function>'
+          )
+          llm_metadata.tool_call_config.regex_syntax.argument_regex = (
+              r'(?s)<parameter=([^>]+)>\s*(.*?)\s*</parameter>'
+          )
 
     # Keep only integer EOS token IDs in `stop_tokens` (`<|im_end|>` = 124900)
     # rather than punctuation-prefixed multi-token string suffixes derived from
