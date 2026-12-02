@@ -60,6 +60,33 @@ def _use_kernel_forward_from_hub(layer_name):
   return decorator
 
 
+def _use_kernelized_func(*args, **kwargs):
+  """No-op replacement for `use_kernelized_func`.
+
+  `_use_kernel_forward_from_hub` returns decorated functions (e.g.
+  `apply_rotary_pos_emb`) unchanged, without the `kernel_layer_name` attribute
+  that the `kernels` implementation of `use_kernelized_func` requires. Hub
+  kernels are never used for export, so the decorator is a no-op, as it is in
+  transformers when `kernels` is not installed. Since transformers 5.25,
+  `kernels` is a required dependency, and without this replacement importing
+  e.g. `modeling_granitemoehybrid` raises `ValueError: Function
+  `apply_rotary_pos_emb` is not decorated with @use_kernel_forward_from_hub`.
+
+  Args:
+    *args: The functions to attach to the decorated class; ignored.
+    **kwargs: Ignored.
+
+  Returns:
+    A decorator that returns the class unchanged.
+  """
+  del args, kwargs
+
+  def decorator(cls):
+    return cls
+
+  return decorator
+
+
 original_use_kernel_forward_from_hub = (
     transformers.integrations.use_kernel_forward_from_hub
 )
@@ -67,3 +94,11 @@ original_use_kernel_forward_from_hub = (
 transformers.integrations.use_kernel_forward_from_hub = (
     _use_kernel_forward_from_hub
 )
+
+# `use_kernelized_func` is not available in transformers v4.
+original_use_kernelized_func = getattr(
+    transformers.integrations, "use_kernelized_func", None
+)
+
+if original_use_kernelized_func is not None:
+  transformers.integrations.use_kernelized_func = _use_kernelized_func
