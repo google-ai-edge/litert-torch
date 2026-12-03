@@ -207,6 +207,34 @@ class TestConvertComposites(testing.V1V2TestCase):
         )
     )
 
+  @parameterized.parameterized.expand([
+      # non integer scale_factor, PyTorch uses 1 / scale_factor
+      ([1, 3, 9, 11], dict(scale_factor=1.5, mode='bilinear')),
+      ([1, 3, 9, 11], dict(scale_factor=0.5, mode='bilinear')),
+      ([1, 3, 9, 11], dict(scale_factor=1.5, mode='nearest')),
+      ([1, 3, 9, 11], dict(scale_factor=0.5, mode='nearest')),
+      # non integer size ratio in nearest mode
+      ([1, 3, 9, 11], dict(size=[5, 5], mode='nearest')),
+      ([1, 3, 9, 11], dict(size=[7, 13], mode='nearest')),
+      ([1, 3, 8, 8], dict(size=[4, 4], mode='nearest')),
+      ([1, 3, 9, 11], dict(size=[18, 33], mode='nearest')),
+  ])
+  def test_convert_interpolate_non_integer_scale(self, input_size, kwargs):
+    """Tests interpolate where PyTorch does not scale by in_size / out_size."""
+    torch_module = _func_to_torch_module(
+        lambda input_tensor: torch.nn.functional.interpolate(  # pylint: disable=unnecessary-lambda
+            input_tensor, **kwargs
+        )
+    )
+    tracing_args = (torch.randn(*input_size),)
+    edge_model = litert_torch.convert(torch_module, tracing_args)
+
+    self.assertTrue(
+        model_coverage.compare_tflite_torch(
+            edge_model, torch_module, tracing_args
+        )
+    )
+
   def test_convert_gelu(self):
     """Tests conversion of a GELU module."""
 
