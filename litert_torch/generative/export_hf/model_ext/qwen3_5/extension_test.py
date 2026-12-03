@@ -18,6 +18,7 @@ import os
 import types
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from litert_torch.generative.export_hf.core import weights_loader as weights_loader_lib
 from litert_torch.generative.export_hf.model_ext import extension as extension_lib
 from litert_torch.generative.export_hf.model_ext.qwen3_5 import extension as qwen3_5_extension
@@ -25,7 +26,7 @@ import safetensors.torch
 import torch
 
 
-class Qwen35ExtensionWeightsLoaderTest(absltest.TestCase):
+class Qwen35ExtensionWeightsLoaderTest(parameterized.TestCase):
   """Tests Qwen3.5 RMSNorm and qkv_norm_rope transforms in Qwen3_5Extension."""
 
   def setUp(self):
@@ -101,6 +102,10 @@ class Qwen35ExtensionWeightsLoaderTest(absltest.TestCase):
     safetensors.torch.save_file(
         {
             "model.norm.weight": self.final_norm_w,
+            "model.layers.0.input_layernorm.weight": self.final_norm_w + 1,
+            "model.layers.0.post_attention_layernorm.weight": (
+                self.final_norm_w + 2
+            ),
             "model.layers.0.linear_attn.norm.weight": self.linear_attn_norm_w,
             "model.layers.0.self_attn.q_proj.weight": q_proj_w,
             "model.layers.0.self_attn.k_proj.weight": self.k_proj_w,
@@ -122,10 +127,12 @@ class Qwen35ExtensionWeightsLoaderTest(absltest.TestCase):
         rope_parameters={"partial_rotary_factor": 0.25},
     )
 
-  def _make_loader(self, use_qkv_norm_rope: bool):
+  def _make_loader(self, use_qkv_norm_rope: bool, use_v2: bool | None = None):
     export_config = types.SimpleNamespace(
         use_qkv_norm_rope_composite=use_qkv_norm_rope
     )
+    if use_v2 is not None:
+      export_config.use_v2 = use_v2
     return weights_loader_lib.HFCheckpointWeightsLoader(
         self.ckpt_dir,
         extra_fused_specs=self.ext.fused_weight_specs,
@@ -198,7 +205,7 @@ class Qwen35ExtensionWeightsLoaderTest(absltest.TestCase):
   def test_keeps_raw_layout_when_composite_disabled(self):
     loader = self._make_loader(use_qkv_norm_rope=False)
     torch.testing.assert_close(
-        loader("model.layers.0.self_attn.q_norm.weight"),
+        loader("static_model.model.layers.0.self_attn.q_norm.weight"),
         self.q_norm_w.to(torch.float32) + 1.0,
     )
     qkv_w = loader("model.layers.0.self_attn.qkv_proj.weight")
@@ -206,6 +213,36 @@ class Qwen35ExtensionWeightsLoaderTest(absltest.TestCase):
     torch.testing.assert_close(
         qkv_w, torch.cat([raw_q_w, self.k_proj_w, self.v_proj_w], dim=0)
     )
+
+  @parameterized.named_parameters(
+      ("no_v2_flag", None, "", False),
+      ("v1_copy", False, "", False),
+      ("v2", True, "", True),
+      ("nested_static_model", False, "model.static_model.", True),
+  )
+  def test_rmsnorm_transform_only_for_patched_lookups(
+      self, use_v2, prefix, expect_patched
+  ):
+    loader = self._make_loader(use_qkv_norm_rope=True, use_v2=use_v2)
+    for name, raw in (
+        ("model.norm.weight", self.final_norm_w),
+        ("model.layers.0.input_layernorm.weight", self.final_norm_w + 1),
+        (
+            "model.layers.0.post_attention_layernorm.weight",
+            self.final_norm_w + 2,
+        ),
+        ("model.layers.0.self_attn.q_norm.weight", self.q_norm_w),
+        ("model.layers.0.self_attn.k_norm.weight", self.k_norm_w),
+    ):
+      with self.subTest(name=name):
+        expected = raw
+        if expect_patched:
+          expected = raw + 1.0
+          if name.endswith(("q_norm.weight", "k_norm.weight")):
+            expected = expected[self.expected_perm]
+        torch.testing.assert_close(
+            loader(prefix + name), expected, rtol=0, atol=0
+        )
 
 
 if __name__ == "__main__":

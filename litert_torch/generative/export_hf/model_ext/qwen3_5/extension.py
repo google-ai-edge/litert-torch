@@ -62,6 +62,27 @@ def _strip_wrapper_prefixes(param_name: str) -> str:
   return stripped
 
 
+def _is_patched_lookup(param_name: str, export_config: Any) -> bool:
+  """Returns whether `param_name` is treated as a lookup into a patched model.
+
+  A true `use_v2` (Converter V2) or a name under `static_model.` (the Qwen3.5
+  exportable wrapper) counts as such a lookup. The V1 copy of a class without
+  `from_pretrained` loads before `apply_qwen3_5_model_patches` runs, so it
+  needs the checkpoint weights as they are.
+  """
+  if getattr(export_config, 'use_v2', False):
+    return True
+  while True:
+    for prefix in _WRAPPER_PREFIXES:
+      if param_name.startswith(prefix):
+        if prefix == 'static_model.':
+          return True
+        param_name = param_name.removeprefix(prefix)
+        break
+    else:
+      return False
+
+
 def _get_partial_rope_perm(model_config: Any) -> torch.Tensor | None:
   """Returns the Qwen3.5 partial-rotary channel permutation for a head."""
   if model_config is None:
@@ -233,6 +254,8 @@ class Qwen3_5Extension(extension_lib.ModelExtension):  # pylint: disable=invalid
     )
     stripped = _strip_wrapper_prefixes(param_name)
     if stripped == 'norm.weight' or stripped.endswith(_RMSNORM_SUFFIXES):
+      if not _is_patched_lookup(param_name, export_config):
+        return None
       raw = try_load(param_name)
       if raw is None:
         return None
