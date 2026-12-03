@@ -69,7 +69,7 @@ class TestLora(googletest.TestCase):
 
   def test_safetensors_to_tflite_conversion(self):
     """Converts safetensors file to TFLite model and verifies tensors and metadata."""
-    from tensorflow.lite.python import schema_py_generated as schema_fb  # pylint: disable=g-direct-tensorflow-import
+    from ai_edge_litert import schema_py_generated as schema_fb
 
     tensor_names = lora_utils.LoRATensorNames(
         attn_query_w_a=(

@@ -29,7 +29,7 @@ import safetensors
 import torch
 import torch.utils._pytree as pytree
 
-from tensorflow.lite.python import schema_py_generated as schema_fb  # pylint: disable=g-direct-tensorflow-import
+from ai_edge_litert import schema_py_generated as schema_fb
 
 _TFLITE_SCHEMA_VERSION = 3
 _TFLITE_FILE_IDENTIFIER = b"TFL3"
