@@ -61,9 +61,10 @@ class _TalkerFlatKVCache:
       value_states: torch.Tensor,
       layer_idx: int,
       cache_kwargs: dict[str, Any] | None = None,
+      **kwargs: Any,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     """Writes current K/V into slot `_step` and returns full cache tensors."""
-    del cache_kwargs
+    del cache_kwargs, kwargs
     bsz = key_states.shape[0]
     k_layer = self._kv_cache[:, 2 * layer_idx : 2 * layer_idx + 1, :, :]
     v_layer = self._kv_cache[:, 2 * layer_idx + 1 : 2 * layer_idx + 2, :, :]

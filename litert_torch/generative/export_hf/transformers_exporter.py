@@ -309,7 +309,7 @@ class LiteRTExporter(exporters_base.HfExporter):
       if target_path is None and litert_config.use_v2:
         target_path = os.path.join(work_dir, f"{signature_name}.tflite")
       litert_model = self._lower_exported_program_to_litert(
-          exported_program,
+          exported_program,  # pyrefly: ignore[bad-argument-type]
           sample_inputs,
           litert_config,
           signature_name=signature_name,
@@ -331,7 +331,7 @@ class LiteRTExporter(exporters_base.HfExporter):
     """Loads a `LiteRTModel` flatbuffer from `path`."""
     return lrt_model_lib.LiteRTModel.load(os.fspath(path))
 
-  def export(
+  def export(  # pyrefly: ignore[bad-override]
       self,
       model: Any,
       sample_inputs: MutableMapping[str, Any],
@@ -367,7 +367,7 @@ class LiteRTExporter(exporters_base.HfExporter):
     )
     return litert_model
 
-  def export_for_generation(
+  def export_for_generation(  # pyrefly: ignore[bad-override]
       self,
       model: Any,
       sample_inputs: MutableMapping[str, Any] | None = None,

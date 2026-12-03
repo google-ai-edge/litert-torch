@@ -644,14 +644,14 @@ class MiniCpmO:
     with model_ext_patches.get_patch_context(patch_name):
       if use_v2:
         with weights_loader_lib.init_params_on_meta():
-          qwen_model = model_cls(llm_config)
+          qwen_model = model_cls(llm_config)  # pyrefly: ignore[bad-argument-type]
         qwen_model.eval()
         base_loader = _MiniCpmOLlmWeightsLoader(
             self.model_dir, tie_word_embeddings=tie_word_embeddings
         )
         weights_loader_lib.load_persistent_buffers_(qwen_model, base_loader)
       else:
-        qwen_model = model_cls(llm_config).eval().to(torch.float32)
+        qwen_model = model_cls(llm_config).eval().to(torch.float32)  # pyrefly: ignore[bad-argument-type]
         populated: set[int] = set()
         weights_utils.copy_module_parameters(
             qwen_model.model,

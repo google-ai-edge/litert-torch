@@ -159,7 +159,7 @@ class Qwen3_5StaticModelHFWrapper(nn.Module):
           **merged_kwargs,
       )
     return CausalLMOutputWithPast(
-        logits=logits, past_key_values=past_key_values
+        logits=logits, cache=past_key_values
     )
 
 

@@ -779,7 +779,7 @@ class Qwen3TTSTokenizerV2DecoderTransformerModel(
     hidden_states = self.output_proj(hidden_states)
     return BaseModelOutputWithPast(
         last_hidden_state=hidden_states,
-        past_key_values=past_key_values if use_cache else None,
+        cache=past_key_values if use_cache else None,
     )
 
 

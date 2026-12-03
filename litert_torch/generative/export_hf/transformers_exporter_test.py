@@ -45,7 +45,7 @@ def _make_tiny_qwen3_model() -> transformers.Qwen3ForCausalLM:
       tie_word_embeddings=True,
   )
   torch.manual_seed(0)
-  return transformers.Qwen3ForCausalLM(config).eval()
+  return transformers.Qwen3ForCausalLM(config).eval()  # pyrefly: ignore[bad-argument-type]
 
 
 class LiteRTConfigTest(parameterized.TestCase):
