@@ -986,20 +986,11 @@ def _quantize_and_cleanup(
   Returns:
     Path of the final (possibly unchanged) TFLite model.
   """
-  quantization_recipe_list = (
-      quantization_recipe.split(',') if quantization_recipe else [None]
+  return quantization.quantize_and_cleanup(
+      model_path,
+      quantization_recipe,
+      keep_temporary_files=keep_temporary_files,
   )
-  for recipe in quantization_recipe_list:
-    prev_path = model_path
-    model_path = maybe_quantize_model(prev_path, recipe)
-    if (
-        not keep_temporary_files
-        and model_path != prev_path
-        and os.path.exists(prev_path)
-    ):
-      os.remove(prev_path)
-    gc.collect()
-  return model_path
 
 
 def update_export_config(

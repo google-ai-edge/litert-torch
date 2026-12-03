@@ -19,12 +19,23 @@ through the `model_ext` registry) can quantize their own artifacts without an
 import cycle.
 """
 
+from __future__ import annotations
+
+import gc
+import os
+import shutil
+from typing import Any
+
 from litert_torch import progress
 
 from litert_quantizer import qtyping
 from litert_quantizer import quantizer as quantizer_lib
 from litert_quantizer import recipe as recipe_lib
 from litert_quantizer import recipe_manager
+
+_DISABLED_QUANT_VALUES: frozenset[str] = frozenset(
+    {'', 'none', 'null', 'false'}
+)
 
 
 def _dynamic_wi8_emb4_afp32():
@@ -202,6 +213,34 @@ _LOCAL_QUANTIZATION_RECIPES = {
 }
 
 
+def normalize_quant_recipe(recipe: Any) -> str | None:
+  """Normalizes a quantization recipe string (supports comma-separated passes).
+
+  Returns `None` when quantization is disabled (`None`, `False`, `''`,
+  `'none'`, `'null'`, `'false'`), otherwise returns the stripped comma-joined
+  recipe string.
+
+  Args:
+    recipe: Raw recipe value from CLI or `ExportableModuleConfig`.
+
+  Returns:
+    Normalized recipe string, or `None` if disabled.
+  """
+  if recipe is None:
+    return None
+  active = [
+      part.strip()
+      for part in str(recipe).split(',')
+      if part.strip() and part.strip().lower() not in _DISABLED_QUANT_VALUES
+  ]
+  return ','.join(active) if active else None
+
+
+def is_quant_disabled(recipe: Any) -> bool:
+  """Returns True when `recipe` disables quantization."""
+  return normalize_quant_recipe(recipe) is None
+
+
 def maybe_quantize_model(
     model_path: str,
     quantization_recipe: str | None = None,
@@ -221,14 +260,66 @@ def maybe_quantize_model(
   Raises:
     ValueError: If the recipe is unknown or cannot be loaded.
   """
-  if not quantization_recipe or str(quantization_recipe).strip().lower() in (
-      'none',
-      'null',
-      'false',
-      '',
-  ):
+  if is_quant_disabled(quantization_recipe):
     return model_path
-  return quantize_model(model_path, quantization_recipe)
+  assert quantization_recipe is not None
+  return quantize_model(model_path, str(quantization_recipe).strip())
+
+
+def quantize_and_cleanup(
+    model_path: str,
+    quantization_recipe: Any,
+    *,
+    keep_temporary_files: bool = False,
+    output_path: str | None = None,
+    run_gc: bool = True,
+) -> str:
+  """Applies optional comma-separated quantization passes and cleans up intermediates.
+
+  Deletes superseded intermediate `.tflite` files (unless
+  `keep_temporary_files=True`) and optionally moves the final artifact to
+  `output_path` (e.g. `.bin` for externalized generic binary sections in
+  `.litertlm` bundles).
+
+  Args:
+    model_path: Path to the exported float32 `.tflite` model.
+    quantization_recipe: Quantization recipe string (may be comma-separated) or
+      disabled sentinel (`None`, `False`, `'none'`, `'null'`, `'false'`, `''`).
+    keep_temporary_files: If False, deletes each input `.tflite` once its
+      quantized version is written, so only the final model stays on disk.
+    output_path: Optional final destination path. When provided and different
+      from the resulting path, moves the final artifact to `output_path`.
+    run_gc: Whether to invoke `gc.collect()` after each quantization pass.
+
+  Returns:
+    Path to the final `.tflite` (or moved `output_path`) artifact.
+  """
+  normalized = normalize_quant_recipe(quantization_recipe)
+  current_path = model_path
+  if normalized is not None:
+    for pass_recipe in normalized.split(','):
+      prev_path = current_path
+      current_path = maybe_quantize_model(prev_path, pass_recipe)
+      if (
+          not keep_temporary_files
+          and current_path != prev_path
+          and os.path.exists(prev_path)
+      ):
+        os.remove(prev_path)
+      if run_gc:
+        gc.collect()
+  elif run_gc:
+    gc.collect()
+
+  if output_path is not None:
+    src_abs = os.path.abspath(current_path)
+    dst_abs = os.path.abspath(output_path)
+    if src_abs != dst_abs:
+      if parent_dir := os.path.dirname(output_path):
+        os.makedirs(parent_dir, exist_ok=True)
+      shutil.move(current_path, output_path)
+      current_path = output_path
+  return current_path
 
 
 @progress.task('Quantize model')

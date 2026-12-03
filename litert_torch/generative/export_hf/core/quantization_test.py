@@ -15,6 +15,8 @@
 """Tests for quantization recipes and utilities."""
 
 import os
+import tempfile
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -55,6 +57,83 @@ class QuantizationTest(parameterized.TestCase):
         quantization.maybe_quantize_model("/tmp/model.tflite", recipe),
         "/tmp/model.tflite",
     )
+
+  def test_normalize_quant_recipe_and_is_quant_disabled(self):
+    for disabled in (
+        None,
+        False,
+        "",
+        "  ",
+        "none",
+        "NONE",
+        "null",
+        "false",
+        "none, null",
+    ):
+      self.assertIsNone(quantization.normalize_quant_recipe(disabled))
+      self.assertTrue(quantization.is_quant_disabled(disabled))
+    self.assertEqual(
+        quantization.normalize_quant_recipe(
+            " dynamic_wi8_afp32 , dynamic_wi4b32_afp32 "
+        ),
+        "dynamic_wi8_afp32,dynamic_wi4b32_afp32",
+    )
+    self.assertEqual(
+        quantization.normalize_quant_recipe("none, dynamic_wi8_afp32, null"),
+        "dynamic_wi8_afp32",
+    )
+    self.assertFalse(quantization.is_quant_disabled("dynamic_wi8_afp32"))
+
+  @parameterized.named_parameters(
+      ("cleanup", False),
+      ("keep_temporary_files", True),
+  )
+  def test_quantize_and_cleanup_multi_pass_and_output_move(
+      self, keep_temporary_files
+  ):
+    with tempfile.TemporaryDirectory() as tmp:
+      fp32 = os.path.join(tmp, "sub_fp32.tflite")
+      with open(fp32, "wb") as f:
+        f.write(b"fp32")
+      pass1 = os.path.join(tmp, "sub_p1.tflite")
+      pass2 = os.path.join(tmp, "sub_p2.tflite")
+      final_bin = os.path.join(tmp, "nested", "sub.bin")
+
+      def fake_quantize(in_path: str, recipe: str | None) -> str:
+        out = pass1 if recipe == "r1" else pass2
+        with open(out, "wb") as f:
+          f.write(f"{os.path.basename(in_path)}->{recipe}".encode())
+        return out
+
+      with mock.patch.object(
+          quantization, "maybe_quantize_model", side_effect=fake_quantize
+      ):
+        result = quantization.quantize_and_cleanup(
+            fp32,
+            "r1, r2",
+            keep_temporary_files=keep_temporary_files,
+            output_path=final_bin,
+        )
+
+      self.assertEqual(result, final_bin)
+      self.assertTrue(os.path.isfile(final_bin))
+      self.assertEqual(os.path.exists(fp32), keep_temporary_files)
+      self.assertEqual(os.path.exists(pass1), keep_temporary_files)
+      self.assertFalse(os.path.exists(pass2))
+
+  @parameterized.named_parameters(
+      ("gc_enabled", True),
+      ("gc_disabled", False),
+  )
+  def test_quantize_and_cleanup_disabled_recipe_gc(self, run_gc):
+    with tempfile.TemporaryDirectory() as tmp:
+      fp32 = os.path.join(tmp, "sub_fp32.tflite")
+      with open(fp32, "wb") as f:
+        f.write(b"fp32")
+      with mock.patch.object(quantization.gc, "collect") as mock_gc:
+        result = quantization.quantize_and_cleanup(fp32, "none", run_gc=run_gc)
+      self.assertEqual(result, fp32)
+      self.assertEqual(mock_gc.call_count, 1 if run_gc else 0)
 
   @parameterized.named_parameters(
       ("dynamic_wi8_emb4_afp32", "dynamic_wi8_emb4_afp32"),

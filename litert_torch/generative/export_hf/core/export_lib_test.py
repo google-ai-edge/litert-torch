@@ -620,7 +620,9 @@ class ExportLibTest(parameterized.TestCase):
       f.write("int8")
 
     with mock.patch.object(
-        export_lib, "maybe_quantize_model", return_value=quantized_path
+        export_lib.quantization,
+        "maybe_quantize_model",
+        return_value=quantized_path,
     ):
       result_path = export_lib._quantize_and_cleanup(
           unquantized_path,
