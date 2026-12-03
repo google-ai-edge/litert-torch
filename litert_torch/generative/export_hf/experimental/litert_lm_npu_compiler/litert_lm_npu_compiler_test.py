@@ -445,6 +445,74 @@ class LitertLmNpuCompilerTest(parameterized.TestCase):
     self.assertEqual(kwargs['mediatek_performance_mode_type'], 'turbo_boost')
     self.assertNotIn('mediatek_option_bundle', kwargs)
 
+  @mock.patch.object(
+      litert_lm_npu_compiler, 'ApplyPlugin', autospec=True, spec_set=True
+  )
+  def test_google_tensor_compile_configs_flags(self, mock_apply_plugin_class):
+    def compile_call_side_effect(*, input_model, output_model, **kwargs):
+      del kwargs  # Unused.
+      with open(input_model.path, 'rb') as orig_f:
+        model_bytes = orig_f.read()
+      with open(output_model.path, 'wb') as f:
+        f.write(model_bytes)
+
+    mock_apply_plugin = mock_apply_plugin_class.return_value
+    mock_apply_plugin.side_effect = compile_call_side_effect
+
+    main_model_path = os.path.join(self.test_dir, 'model.tflite')
+    with open(main_model_path, 'wb') as f:
+      f.write(build_dummy_tflite_model([('serving_default', 0)]))
+    metadata_path = os.path.join(self.test_dir, 'metadata.pb')
+    with open(metadata_path, 'wb') as f:
+      f.write(llm_metadata_pb2.LlmMetadata().SerializeToString())
+    tokenizer_path = os.path.join(self.test_dir, 'tokenizer.model')
+    with open(tokenizer_path, 'w') as f:
+      f.write('dummy')
+
+    input_litertlm_path = os.path.join(self.test_dir, 'input.litertlm')
+    builder = litertlm_builder.LitertLmFileBuilder()
+    builder.add_tflite_model(
+        main_model_path, llm_metadata_pb2.LlmMetadata.TF_LITE_PREFILL_DECODE
+    )
+    builder.add_llm_metadata(metadata_path)
+    builder.add_sentencepiece_tokenizer(tokenizer_path)
+    with open(input_litertlm_path, 'wb') as f:
+      builder.build(f)
+
+    # Base64-encoded CompilerOptions (as written by encode_compiler_options),
+    # including '=' padding, must reach the plugin unchanged.
+    extra_options = '4gQG4AwBwBABsAcDuAcDuA8BkhMCCAE='
+    litert_lm_npu_compiler.compile_litertlm(
+        input_litertlm=input_litertlm_path,
+        output_litertlm=os.path.join(self.test_dir, 'output.litertlm'),
+        backend='google_tensor',
+        soc_model='Tensor_G6',
+        compile_configs={
+            'prefill_decode': {
+                'flags': [
+                    f'--google_tensor_extra_options={extra_options}',
+                    '--google_tensor_sharding_intensity=minimal',
+                ]
+            }
+        },
+    )
+
+    mock_apply_plugin.assert_called_once()
+    kwargs = mock_apply_plugin.call_args.kwargs
+    self.assertEqual(kwargs['soc_manufacturer'], 'Google')
+    self.assertEqual(kwargs['soc_model'], 'Tensor_G6')
+    self.assertEqual(kwargs['google_tensor_extra_options'], extra_options)
+    self.assertEqual(kwargs['google_tensor_sharding_intensity'], 'minimal')
+
+  def test_google_tensor_sdk_libs_path_from_env(self):
+    with mock.patch.dict(
+        os.environ, {'GOOGLE_TENSOR_COMPILER_LIB': '/path/to/compiler'}
+    ):
+      self.assertEqual(
+          litert_lm_npu_compiler._get_google_tensor_sdk_libs_path(),
+          '/path/to/compiler',
+      )
+
   @mock.patch(
       'litert_torch.generative.export_hf.experimental.litert_lm_npu_compiler.litert_lm_npu_compiler.ApplyPlugin'
   )
