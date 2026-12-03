@@ -334,15 +334,15 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
       # In a prefill chunk the runtime gives the real tokens increasing
       # positions and the padding rows position 0, so the positions mark the
       # padding rows. The token ids do not: a prompt may contain the pad token.
-      valid_mask_0 = torch.ones_like(input_pos[:1], dtype=torch.bool).unsqueeze(
-          0
-      )
-      if input_pos.shape[0] > 1:
-        valid_mask_1 = input_pos[1:] > input_pos[:-1]
-      else:
-        valid_mask_1 = torch.ones_like(input_pos[1:], dtype=torch.bool)
-      valid_mask_1 = valid_mask_1.unsqueeze(0)
-      valid_mask = torch.cat([valid_mask_0, valid_mask_1], dim=1)
+      # A slice of length prefill_length - 1 adds a 3 <= prefill_length guard
+      # in torch.export, and the LiteRT GPU delegate rejects rank-1 padding.
+      pos = input_pos.unsqueeze(0)
+      prev = torch.cat(
+          (pos[:, :1], pos),
+          dim=1,
+      )[:, :-1]
+      first_row = torch.arange(input_pos.shape[0], device=input_pos.device) == 0
+      valid_mask = (pos > prev) | first_row
 
     if valid_mask is not None:
       ret["valid_mask"] = valid_mask
