@@ -207,6 +207,20 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
     sliding_window = getattr(text_config, "sliding_window", None)
 
     valid_mask = None
+    if input_pos is not None:
+      # In a prefill chunk the runtime gives the real tokens increasing
+      # positions and the padding rows position 0, so the positions mark the
+      # padding rows. The token ids do not: a prompt may contain the pad token.
+      # A slice of length prefill_length - 1 adds a 3 <= prefill_length guard
+      # in torch.export, and the LiteRT GPU delegate rejects rank-1 padding.
+      pos = input_pos.unsqueeze(0)
+      prev = torch.cat(
+          (pos[:, :1], pos),
+          dim=1,
+      )[:, :-1]
+      first_row = torch.arange(input_pos.shape[0], device=input_pos.device) == 0
+      valid_mask = (pos > prev) | first_row
+
     # Currently we generate the valid mask either from input tokens or position.
     # But we should consider a unified way to do this or leave it to the
     # pipeline to pass in as an argument.
@@ -214,17 +228,9 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
       pad_token_id = getattr(text_config, "pad_token_id", 0)
       if pad_token_id is None:
         pad_token_id = 0
-      valid_mask = tokens != pad_token_id
-    elif input_pos is not None:
-      valid_mask_0 = torch.ones_like(input_pos[:1], dtype=torch.bool).unsqueeze(
-          0
-      )
-      if input_pos.shape[0] > 1:
-        valid_mask_1 = input_pos[1:] > input_pos[:-1]
-      else:
-        valid_mask_1 = torch.ones_like(input_pos[1:], dtype=torch.bool)
-      valid_mask_1 = valid_mask_1.unsqueeze(0)
-      valid_mask = torch.cat([valid_mask_0, valid_mask_1], dim=1)
+      sliding_valid_mask = tokens != pad_token_id
+    else:
+      sliding_valid_mask = valid_mask
 
     if sliding_window is not None:
       masks = {
@@ -259,7 +265,7 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
             else:
               masks["sliding_attention"] = (
                   sliding_window_attention_mask.build_full_mask_with_valid_mask(
-                      valid_mask,
+                      sliding_valid_mask,
                       sliding_window,
                       self.export_config.sliding_window_ring_buffer_size,
                       input_pos[0],
@@ -299,7 +305,7 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
             else:
               masks["sliding_attention"] = (
                   sliding_window_attention_mask.build_full_mask_with_valid_mask(
-                      valid_mask,
+                      sliding_valid_mask,
                       sliding_window,
                       self.export_config.sliding_window_ring_buffer_size,
                       input_pos[0],
@@ -328,21 +334,6 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
       ret["inputs_embeds"] = embeddings.to(self.export_config.get_cache_dtype())
     else:
       ret["input_ids"] = tokens
-
-    valid_mask = None
-    if input_pos is not None:
-      # In a prefill chunk the runtime gives the real tokens increasing
-      # positions and the padding rows position 0, so the positions mark the
-      # padding rows. The token ids do not: a prompt may contain the pad token.
-      # A slice of length prefill_length - 1 adds a 3 <= prefill_length guard
-      # in torch.export, and the LiteRT GPU delegate rejects rank-1 padding.
-      pos = input_pos.unsqueeze(0)
-      prev = torch.cat(
-          (pos[:, :1], pos),
-          dim=1,
-      )[:, :-1]
-      first_row = torch.arange(input_pos.shape[0], device=input_pos.device) == 0
-      valid_mask = (pos > prev) | first_row
 
     if valid_mask is not None:
       ret["valid_mask"] = valid_mask
