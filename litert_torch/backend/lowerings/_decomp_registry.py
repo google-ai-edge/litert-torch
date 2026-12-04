@@ -164,6 +164,22 @@ def _conv1d_decomp(
       padding = [padding]
     if isinstance(dilation, (int, torch.SymInt)):
       dilation = [dilation]
+    if isinstance(padding, str):
+      # aten.conv1d.padding passes "valid" or "same". aten.convolution takes
+      # one padding amount per dimension, so "same" is padded explicitly when
+      # the two sides differ (PyTorch puts the extra element at the end).
+      if padding == "valid":
+        padding = [0]
+      elif padding == "same":
+        total = dilation[0] * (weight.shape[-1] - 1)
+        low = total // 2
+        if total % 2 == 0:
+          padding = [low]
+        else:
+          x = torch.nn.functional.pad(x, [low, total - low])
+          padding = [0]
+      else:
+        return NotImplemented
     x4 = x.unsqueeze(-2)
     w4 = weight.unsqueeze(-2)
     out = torch.ops.aten.convolution.default(
