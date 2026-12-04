@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+import dataclasses
 import importlib.metadata
+from typing import Any
+from unittest import mock
 
 orig_version = importlib.metadata.version
 
@@ -399,6 +402,96 @@ class Qwen35ExportableTest(absltest.TestCase):
         rtol=5e-3,
         atol=5e-3,
     )
+
+  def test_f_model_output_cache_kwargs_dual_transformers_compat(self):
+    """Verifies dual cache/past_key_values output compatibility."""
+
+    @dataclasses.dataclass
+    class _NewCausalLMOutput:
+      logits: Any = None
+      cache: Any = None
+
+    @dataclasses.dataclass
+    class _LegacyCausalLMOutput:
+      logits: Any = None
+      past_key_values: Any = None
+
+    class _PlainOutput:
+
+      def __init__(self, **kwargs: Any):
+        self.kwargs = kwargs
+
+    export_config = exportable_module_config.ExportableModuleConfig(
+        model="qwen3_5_dummy",
+        task=exportable_module_config.ExportTask.TEXT_GENERATION,
+        batch_size=1,
+        cache_length=32,
+        prefill_lengths=[2],
+    )
+    prefill_mod = qwen3_5_exportable.LiteRTExportableModuleForQwen3_5Prefill(
+        self.hf_model, export_config
+    )
+    sample = prefill_mod.get_sample_inputs(self.config)["prefill_2"][0]
+    tokens = sample["tokens"]
+    input_pos = torch.arange(2, dtype=torch.int64)
+    mask = qwen3_5_exportable.create_qwen3_5_attention_mask(2, 32, input_pos)
+
+    legacy_inputs = (
+        prefill_mod.adapt_inputs(
+            tokens, None, input_pos, sample["kv_cache"], mask
+        )
+        | prefill_mod.attention_kwargs()
+    )
+    with (
+        torch.no_grad(),
+        mock.patch.object(
+            qwen3_5_exportable, "CausalLMOutputWithPast", _LegacyCausalLMOutput
+        ),
+    ):
+      legacy_out = prefill_mod.model(**legacy_inputs)
+    self.assertIsInstance(legacy_out, _LegacyCausalLMOutput)
+    self.assertEqual(
+        tuple(legacy_out.logits.shape), (1, 2, self.config.vocab_size)
+    )
+    self.assertIsNotNone(legacy_out.past_key_values)
+
+    sample_new = prefill_mod.get_sample_inputs(self.config)["prefill_2"][0]
+    new_inputs = (
+        prefill_mod.adapt_inputs(
+            tokens, None, input_pos, sample_new["kv_cache"], mask
+        )
+        | prefill_mod.attention_kwargs()
+    )
+    with (
+        torch.no_grad(),
+        mock.patch.object(
+            qwen3_5_exportable, "CausalLMOutputWithPast", _NewCausalLMOutput
+        ),
+    ):
+      new_out = prefill_mod.model(**new_inputs)
+    self.assertIsInstance(new_out, _NewCausalLMOutput)
+    self.assertEqual(
+        tuple(new_out.logits.shape), (1, 2, self.config.vocab_size)
+    )
+    self.assertIsNotNone(new_out.cache)
+
+    sample_plain = prefill_mod.get_sample_inputs(self.config)["prefill_2"][0]
+    plain_inputs = (
+        prefill_mod.adapt_inputs(
+            tokens, None, input_pos, sample_plain["kv_cache"], mask
+        )
+        | prefill_mod.attention_kwargs()
+    )
+    with (
+        torch.no_grad(),
+        mock.patch.object(
+            qwen3_5_exportable, "CausalLMOutputWithPast", _PlainOutput
+        ),
+    ):
+      plain_out = prefill_mod.model(**plain_inputs)
+    self.assertIsInstance(plain_out, _PlainOutput)
+    self.assertNotIn("cache", plain_out.kwargs)
+    self.assertIsNotNone(plain_out.kwargs["past_key_values"])
 
 
 if __name__ == "__main__":

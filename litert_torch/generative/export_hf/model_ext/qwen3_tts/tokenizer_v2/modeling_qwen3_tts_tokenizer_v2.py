@@ -16,7 +16,7 @@
 # limitations under the License.
 #
 # Modified copy of qwen_tts/core/tokenizer_12hz (qwen-tts 0.1.1, written for
-# transformers==4.57.3) with three shims so it loads under transformers 5.x:
+# transformers==4.57.3) with shims so it loads under transformers 5.x:
 #   1. check_model_inputs: 5.x made it a plain decorator; replaced with an
 #      identity decorator factory (it only wires optional output recording).
 #   2. ROPE_INIT_FUNCTIONS lost the 'default' key in 5.x; the rotary
@@ -28,12 +28,15 @@
 #   4. auto_docstring decorators removed so this vendored file is not coupled to
 #      upstream transformers ModelArgs changes (e.g. past_key_values -> cache in
 #      5.24).
+#   5. BaseModelOutputWithPast cache kwarg dynamically uses `cache=` on
+#      transformers >=5.24 and `past_key_values=` on transformers <=5.20.
 """PyTorch Qwen3TTSTokenizerV2 model."""
 
 from dataclasses import dataclass
 import math
 from typing import Callable, List, Optional, Union
 
+from litert_torch.generative.export_hf.core import utils
 import numpy as np
 import torch
 from torch import nn
@@ -779,7 +782,9 @@ class Qwen3TTSTokenizerV2DecoderTransformerModel(
     hidden_states = self.output_proj(hidden_states)
     return BaseModelOutputWithPast(
         last_hidden_state=hidden_states,
-        cache=past_key_values if use_cache else None,
+        **utils.model_output_cache_kwargs(
+            BaseModelOutputWithPast, past_key_values if use_cache else None
+        ),
     )
 
 

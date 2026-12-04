@@ -14,8 +14,10 @@
 # ==============================================================================
 """Utility functions."""
 
+from collections.abc import Mapping
 import os
 import re
+from typing import Any
 import torch
 
 
@@ -158,3 +160,25 @@ def get_magic_number_for(org_number: int) -> int:
   while not is_magic_number_(org_number):
     org_number += 1
   return org_number
+
+
+def model_output_cache_kwargs(
+    output_cls: type[Any], cache: Any
+) -> Mapping[str, Any]:
+  """Returns cache kwargs compatible with transformers <=5.20 and >=5.24.
+
+  `transformers` >=5.24 renamed the cache field on `ModelOutput` dataclasses
+  (such as `CausalLMOutputWithPast` and `BaseModelOutputWithPast`) from
+  `past_key_values` to `cache`, while older 5.x releases still declare
+  `past_key_values`.
+
+  Args:
+    output_cls: The Hugging Face `ModelOutput` dataclass type to construct.
+    cache: The cache value (or `None`) to pass to the constructor.
+
+  Returns:
+    A single-entry mapping with key `'cache'` or `'past_key_values'`.
+  """
+  if 'cache' in getattr(output_cls, '__dataclass_fields__', ()):
+    return {'cache': cache}
+  return {'past_key_values': cache}

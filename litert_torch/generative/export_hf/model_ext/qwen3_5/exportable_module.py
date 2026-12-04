@@ -18,6 +18,7 @@
 from typing import Any, Dict, Optional
 from litert_torch.generative.export_hf.core import attention as _
 from litert_torch.generative.export_hf.core import exportable_module
+from litert_torch.generative.export_hf.core import utils
 from litert_torch.generative.export_hf.core.external_emb import exportable_module as external_emb_module
 from litert_torch.generative.export_hf.core.split_cache import attention as _
 from litert_torch.generative.export_hf.core.split_cache import exportable_module as split_cache_module
@@ -159,7 +160,10 @@ class Qwen3_5StaticModelHFWrapper(nn.Module):
           **merged_kwargs,
       )
     return CausalLMOutputWithPast(
-        logits=logits, cache=past_key_values
+        logits=logits,
+        **utils.model_output_cache_kwargs(
+            CausalLMOutputWithPast, past_key_values
+        ),
     )
 
 
