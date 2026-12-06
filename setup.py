@@ -85,6 +85,9 @@ setup(
             "*.json",
             "configs/*.json",
         ],
+        "litert_torch.generative.export_hf.model_ext.inkling2_loop": [
+            "recipes/*.json",
+        ],
     },
     python_requires=">=3.10",
     install_requires=[
