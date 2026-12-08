@@ -86,7 +86,7 @@ class MiniCpmOGeluTransformerBlock(nn.Module):
       intermediate_size: int,
       k_bias: bool = True,
       tanh_gelu: bool = False,
-      layer_norm_eps: float = 1e-6,
+      layer_norm_eps: float = 1e-5,
   ):
     super().__init__()
     self.hidden_size = hidden_size
@@ -122,7 +122,8 @@ class MiniCpmOGeluTransformerBlock(nn.Module):
         .reshape(b, s, self.num_heads, self.head_dim)
         .permute(0, 2, 1, 3)
     )
-    scores = torch.matmul(q, k) * (1.0 / math.sqrt(float(self.head_dim)))
+    inv_sqrt_s = float(self.head_dim) ** -0.25
+    scores = torch.matmul(q * inv_sqrt_s, k * inv_sqrt_s)
     if attn_mask is not None:
       scores = scores + attn_mask
     probs = F.softmax(scores, dim=-1)
@@ -184,10 +185,11 @@ class MiniCpmOVisionEncoderModule(nn.Module):
             vision_intermediate_size,
             k_bias=True,
             tanh_gelu=True,
+            layer_norm_eps=1e-5,
         )
         for _ in range(vision_num_layers)
     ])
-    self.post_layernorm = nn.LayerNorm(vision_hidden_size, eps=1e-6)
+    self.post_layernorm = nn.LayerNorm(vision_hidden_size, eps=1e-5)
 
     # Perceiver resampler: cross-attention from `query_num` learned queries into
     # patch embeddings + 2D sin-cos positional embeddings, followed by
@@ -200,13 +202,13 @@ class MiniCpmOVisionEncoderModule(nn.Module):
     )
     self.latents = nn.Parameter(torch.randn(query_num, llm_hidden_size) * 0.02)
     self.kv_proj = _make_linear(vision_hidden_size, llm_hidden_size, bias=False)
-    self.ln_q = nn.LayerNorm(llm_hidden_size, eps=1e-6)
-    self.ln_kv = nn.LayerNorm(llm_hidden_size, eps=1e-6)
+    self.ln_q = nn.LayerNorm(llm_hidden_size, eps=1e-5)
+    self.ln_kv = nn.LayerNorm(llm_hidden_size, eps=1e-5)
     self.attn_q = _make_linear(llm_hidden_size, llm_hidden_size, bias=True)
     self.attn_k = _make_linear(llm_hidden_size, llm_hidden_size, bias=True)
     self.attn_v = _make_linear(llm_hidden_size, llm_hidden_size, bias=True)
     self.attn_out = _make_linear(llm_hidden_size, llm_hidden_size, bias=True)
-    self.ln_post = nn.LayerNorm(llm_hidden_size, eps=1e-6)
+    self.ln_post = nn.LayerNorm(llm_hidden_size, eps=1e-5)
     self.proj = nn.Parameter(
         torch.eye(llm_hidden_size, dtype=torch.float32) * 0.02
     )
@@ -246,7 +248,7 @@ class MiniCpmOVisionEncoderModule(nn.Module):
     valid_mask = (
         (position_ids >= 0).to(pixel_values.dtype).unsqueeze(1).unsqueeze(2)
     )
-    attn_mask = (1.0 - valid_mask) * (-1e9)
+    attn_mask = (1.0 - valid_mask) * (-1e4)
     x = self.encode_patches(pixel_values, vit_pos_ids, attn_mask)
 
     kv = self.ln_kv(self.kv_proj(x))  # [1, N, llm_hidden_size]
@@ -272,9 +274,8 @@ class MiniCpmOVisionEncoderModule(nn.Module):
         .reshape(1, n, self.resampler_heads, self.resampler_head_dim)
         .permute(0, 2, 1, 3)
     )
-    scores = torch.matmul(k, q_t).permute(0, 1, 3, 2) * (
-        1.0 / math.sqrt(float(self.resampler_head_dim))
-    )
+    inv_sqrt_s = float(self.resampler_head_dim) ** -0.25
+    scores = torch.matmul(k * inv_sqrt_s, q_t * inv_sqrt_s).permute(0, 1, 3, 2)
     scores = scores + attn_mask
     probs = F.softmax(scores, dim=-1)
     attn_out = (
@@ -396,7 +397,7 @@ class MiniCpmOAudioEncoderModule(nn.Module):
             (idx.unsqueeze(0) < valid_conv2).unsqueeze(1).unsqueeze(2)
         )  # [B, 1, 1, S]
         allowed = allowed & key_valid
-      attn_mask = (1.0 - allowed.to(x.dtype)) * (-1e9)
+      attn_mask = (1.0 - allowed.to(x.dtype)) * (-1e4)
 
     for blk in self.blocks:
       x = blk(x, attn_mask)

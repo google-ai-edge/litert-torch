@@ -194,11 +194,7 @@ class QwenOmniTtsDecoderWrapper(nn.Module):
         c_step_idx.reshape(()).to(torch.int32), 0, self.max_cache_len - 1
     )
     valid = self._cache_positions <= step
-    causal_mask = torch.where(
-        valid,
-        torch.zeros((), dtype=a_cond_emb.dtype, device=a_cond_emb.device),
-        torch.full((), -1e9, dtype=a_cond_emb.dtype, device=a_cond_emb.device),
-    )
+    causal_mask = (1.0 - valid.to(a_cond_emb.dtype)) * (-1e4)
     mask_dict = {lt: causal_mask for lt in self._layer_types}
     kv_cache: Any = _TalkerFlatKVCache(
         d_kv_cache, step, self.num_kv_heads, self.head_dim

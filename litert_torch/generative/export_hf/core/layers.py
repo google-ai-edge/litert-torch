@@ -172,7 +172,7 @@ def sdpa_rank4(
     attention_mask: torch.Tensor | None = None,
     num_kv_groups: int = 1,
     scale: float | None = None,
-    mask_value: float = -1e9,
+    mask_value: float = -1e4,
 ) -> torch.Tensor:
   """Rank-<=4 scaled dot-product attention with Converter V2-safe float masks.
 
@@ -200,11 +200,18 @@ def sdpa_rank4(
   resolved_scale = (
       float(scale) if scale is not None else 1.0 / math.sqrt(q.shape[-1])
   )
-  k_rep = repeat_kv_rank4(k, num_kv_groups)
   v_rep = repeat_kv_rank4(v, num_kv_groups)
-  scores = torch.matmul(q.float(), k_rep.float().transpose(-2, -1)) * (
-      resolved_scale
-  )
+  if resolved_scale > 0.0:
+    # Symmetric pre-scaling keeps both Q and K balanced inside FP16 normal
+    # range while preventing unscaled Q @ K^T overflow, and scales K before
+    # GQA repetition.
+    half_scale = math.sqrt(resolved_scale)
+    q_scaled = q.float() * half_scale
+    k_rep = repeat_kv_rank4(k.float() * half_scale, num_kv_groups)
+    scores = torch.matmul(q_scaled, k_rep.transpose(-2, -1))
+  else:
+    k_rep = repeat_kv_rank4(k.float(), num_kv_groups)
+    scores = torch.matmul(q.float(), k_rep.transpose(-2, -1)) * resolved_scale
   if attention_mask is not None:
     if attention_mask.dtype == torch.bool:
       additive_mask = (

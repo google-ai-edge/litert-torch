@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import tempfile
 
@@ -26,6 +27,54 @@ from litert_torch.generative.export_hf.model_ext import omni_testing
 import torch
 from torch import nn
 import torch.nn.functional as F
+
+
+class _Fp16SimMode(torch.overrides.TorchFunctionMode):
+  """Simulates WebGPU FP16 intermediate arithmetic on matmul, mul, and add."""
+
+  _FP16_OPS = frozenset({
+      torch.matmul,
+      torch.Tensor.matmul,
+      torch.mul,
+      torch.Tensor.mul,
+      torch.Tensor.__mul__,
+      torch.Tensor.__rmul__,
+      torch.add,
+      torch.Tensor.add,
+      torch.Tensor.__add__,
+      torch.Tensor.__radd__,
+  })
+
+  def __init__(self):
+    super().__init__()
+    self.intercepted_ops: list[object] = []
+
+  @staticmethod
+  def _to_fp16(arg):
+    if isinstance(arg, torch.Tensor) and arg.is_floating_point():
+      return arg.to(torch.float16)
+    if isinstance(arg, float):
+      return torch.tensor(arg, dtype=torch.float16)
+    return arg
+
+  def __torch_function__(self, func, types, args=(), kwargs=None):
+    kwargs = kwargs or {}
+    if func in self._FP16_OPS:
+      self.intercepted_ops.append(func)
+      orig_dtype = next(
+          (
+              a.dtype
+              for a in args
+              if isinstance(a, torch.Tensor) and a.is_floating_point()
+          ),
+          torch.float32,
+      )
+      fp16_args = tuple(self._to_fp16(a) for a in args)
+      res = func(*fp16_args, **kwargs)
+      if isinstance(res, torch.Tensor) and res.is_floating_point():
+        return res.to(orig_dtype)
+      return res
+    return func(*args, **kwargs)
 
 
 class _SdpaExportWrapper(nn.Module):
@@ -202,6 +251,112 @@ class LayersTest(absltest.TestCase):
           {'q': q, 'k': k, 'v': v, 'mask': additive},
           atol=1e-4,
       )
+
+  def test_sdpa_rank4_fp16_safe_prescaling_and_mask(self):
+    # Guard the FP16-safe default mask_value (-1e4, not -1e9 which overflows to
+    # -inf in FP16 and causes 0.0 * (-inf) = NaN on valid positions).
+    sig = inspect.signature(layers.sdpa_rank4)
+    self.assertEqual(sig.parameters['mask_value'].default, -1e4)
+
+    # Large-magnitude Q/K (`head_dim=64`, `|q|=|k|=56.0`):
+    # - unscaled Q @ K^T = 64 * 56^2 = 200,704 (> FP16 max 65,504 -> inf),
+    # - scaling ONLY q or ONLY k by half_scale = 64**-0.25 gives 70,959 (inf),
+    # - symmetric pre-scaling on BOTH q and k gives 25,088 (finite).
+    # Bool mask valid entries (`1.0 - True = 0.0`) multiplied by default
+    # `mask_value=-1e4` must also stay finite under FP16 arithmetic.
+    q = torch.full((1, 2, 2, 64), 56.0, dtype=torch.float32)
+    k = torch.full((1, 1, 2, 64), 56.0, dtype=torch.float32)
+    v = torch.tensor([[[[1.0] * 64, [3.0] * 64]]], dtype=torch.float32)
+    valid = torch.tensor([[[[True, False]]]], dtype=torch.bool)
+    ref = F.scaled_dot_product_attention(
+        q,
+        torch.repeat_interleave(k, 2, dim=1),
+        torch.repeat_interleave(v, 2, dim=1),
+        attn_mask=(1.0 - valid.float()) * -1e4,
+    )
+    with _Fp16SimMode() as fp16_mode:
+      out = layers.sdpa_rank4(q, k, v, attention_mask=valid, num_kv_groups=2)
+      # Confirm the FP16 simulator intercepted matmul, mul, and add, and
+      # genuinely catches both a -1e9 mask regression (0.0 * -inf = NaN) and
+      # unscaled / single-sided Q @ K^T overflow (> 65504 -> inf).
+      self.assertIn(torch.matmul, fp16_mode.intercepted_ops)
+      self.assertTrue(
+          any(
+              op in (torch.mul, torch.Tensor.mul, torch.Tensor.__mul__)
+              for op in fp16_mode.intercepted_ops
+          )
+      )
+      out_overflow_mask = layers.sdpa_rank4(
+          q, k, v, attention_mask=valid, num_kv_groups=2, mask_value=-1e9
+      )
+      k_rep = layers.repeat_kv_rank4(k, 2)
+      self.assertTrue(
+          torch.isinf(torch.matmul(q, k_rep.transpose(-2, -1))).all()
+      )
+      half_scale = float(q.shape[-1]) ** -0.25
+      self.assertTrue(
+          torch.isinf(
+              torch.matmul(q * half_scale, k_rep.transpose(-2, -1))
+          ).all()
+      )
+      self.assertTrue(
+          torch.isinf(
+              torch.matmul(q, (k_rep * half_scale).transpose(-2, -1))
+          ).all()
+      )
+    self.assertTrue(torch.isfinite(out).all())
+    torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-3)
+    self.assertTrue(torch.isnan(out_overflow_mask).all())
+
+    # Moderate non-uniform Q/K with non-saturated softmax under FP16 simulation
+    # also catches missing half_scale on either Q or K via parity against FP32.
+    torch.manual_seed(7)
+    q_mod = torch.randn(1, 2, 3, 64, dtype=torch.float32)
+    k_mod = torch.randn(1, 1, 4, 64, dtype=torch.float32)
+    v_mod = torch.randn(1, 1, 4, 64, dtype=torch.float32)
+    valid_mod = torch.tensor([[[[True, True, True, False]]]], dtype=torch.bool)
+    ref_mod = F.scaled_dot_product_attention(
+        q_mod,
+        torch.repeat_interleave(k_mod, 2, dim=1),
+        torch.repeat_interleave(v_mod, 2, dim=1),
+        attn_mask=(1.0 - valid_mod.float()) * -1e4,
+    )
+    with _Fp16SimMode():
+      out_mod = layers.sdpa_rank4(
+          q_mod, k_mod, v_mod, attention_mask=valid_mod, num_kv_groups=2
+      )
+    self.assertTrue(torch.isfinite(out_mod).all())
+    torch.testing.assert_close(out_mod, ref_mod, atol=1e-2, rtol=1e-2)
+
+  def test_sdpa_rank4_non_positive_scale(self):
+    torch.manual_seed(13)
+    q = torch.randn(1, 2, 3, 8, dtype=torch.float32)
+    k = torch.randn(1, 1, 4, 8, dtype=torch.float32)
+    v = torch.randn(1, 1, 4, 8, dtype=torch.float32)
+    valid = torch.tensor([[[[True, True, False, False]]]], dtype=torch.bool)
+
+    # scale=0.0 zeroes Q @ K^T scores -> uniform attention over valid keys.
+    out_zero = layers.sdpa_rank4(
+        q, k, v, attention_mask=valid, num_kv_groups=2, scale=0.0
+    )
+    expected_zero = torch.repeat_interleave(
+        v[:, :, :2, :].mean(dim=2, keepdim=True), 2, dim=1
+    ).expand_as(out_zero)
+    torch.testing.assert_close(out_zero, expected_zero, atol=1e-5, rtol=1e-5)
+
+    # Negative scale exercises the `resolved_scale <= 0.0` branch distinctly
+    # from `math.sqrt(resolved_scale)`.
+    out_neg = layers.sdpa_rank4(
+        q, k, v, attention_mask=valid, num_kv_groups=2, scale=-0.25
+    )
+    k_rep = torch.repeat_interleave(k, 2, dim=1)
+    v_rep = torch.repeat_interleave(v, 2, dim=1)
+    scores_neg = (
+        torch.matmul(q, k_rep.transpose(-2, -1)) * -0.25
+        + (1.0 - valid.float()) * -1e4
+    )
+    ref_neg = torch.matmul(F.softmax(scores_neg, dim=-1), v_rep)
+    torch.testing.assert_close(out_neg, ref_neg, atol=1e-5, rtol=1e-5)
 
   def test_swiglu_feed_forward_both_namings(self):
     torch.manual_seed(3)

@@ -412,7 +412,7 @@ class _FlowConformerBlock(nn.Module):
     self.d_model = d_model
     self.num_heads = num_heads
     self.head_dim = d_model // num_heads
-    self.norm_mha = nn.LayerNorm(d_model, eps=1e-12)
+    self.norm_mha = nn.LayerNorm(d_model, eps=1e-5)
     self.pos_bias_u = nn.Parameter(
         torch.zeros(num_heads, self.head_dim, dtype=torch.float32)
     )
@@ -424,7 +424,7 @@ class _FlowConformerBlock(nn.Module):
     self.linear_v = _make_linear(d_model, d_model, bias=True)
     self.linear_out = _make_linear(d_model, d_model, bias=True)
     self.linear_pos = _make_linear(d_model, d_model, bias=False)
-    self.norm_ff = nn.LayerNorm(d_model, eps=1e-12)
+    self.norm_ff = nn.LayerNorm(d_model, eps=1e-5)
     self.ff_w1 = _make_linear(d_model, ffn_dim, bias=True)
     self.ff_w2 = _make_linear(ffn_dim, d_model, bias=True)
 
@@ -449,15 +449,22 @@ class _FlowConformerBlock(nn.Module):
         .reshape(n_batch_pos, p_len, self.num_heads, self.head_dim)
         .permute(0, 2, 1, 3)
     )
+    inv_sqrt_s = float(self.head_dim) ** -0.25
     q_with_bias_u = (
-        q + self.pos_bias_u.reshape(1, 1, self.num_heads, self.head_dim)
+        (q + self.pos_bias_u.reshape(1, 1, self.num_heads, self.head_dim))
+        * inv_sqrt_s
     ).permute(0, 2, 1, 3)
     q_with_bias_v = (
-        q + self.pos_bias_v.reshape(1, 1, self.num_heads, self.head_dim)
+        (q + self.pos_bias_v.reshape(1, 1, self.num_heads, self.head_dim))
+        * inv_sqrt_s
     ).permute(0, 2, 1, 3)
-    matrix_ac = torch.matmul(q_with_bias_u, k.permute(0, 1, 3, 2))
-    matrix_bd = _rel_shift(torch.matmul(q_with_bias_v, p.permute(0, 1, 3, 2)))
-    scores = (matrix_ac + matrix_bd) * (1.0 / math.sqrt(float(self.head_dim)))
+    matrix_ac = torch.matmul(
+        q_with_bias_u, (k * inv_sqrt_s).permute(0, 1, 3, 2)
+    )
+    matrix_bd = _rel_shift(
+        torch.matmul(q_with_bias_v, (p * inv_sqrt_s).permute(0, 1, 3, 2))
+    )
+    scores = matrix_ac + matrix_bd
     attn = F.softmax(scores, dim=-1)
     attn_out = torch.matmul(attn, v).permute(0, 2, 1, 3).reshape(b, t, d)
     x = x + self.linear_out(attn_out)
@@ -509,7 +516,7 @@ class _FlowEncode(nn.Module):
         _FlowConformerBlock(flow_dim, flow_heads, flow_ffn_dim)
         for _ in range(num_up_encoders)
     ])
-    self.after_norm = nn.LayerNorm(flow_dim, eps=1e-12)
+    self.after_norm = nn.LayerNorm(flow_dim, eps=1e-5)
     self.encoder_proj = _make_linear(flow_dim, mel_bins, bias=True)
 
   def forward(self, audio_codes: torch.Tensor) -> torch.Tensor:
@@ -561,18 +568,18 @@ class _FlowDitBlock(nn.Module):
     self.adaLN_linear = _make_linear(  # pylint: disable=invalid-name
         dim, 9 * dim, bias=True
     )
-    self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+    self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-5)
     self.attn_to_q = _make_linear(dim, dim, bias=True)
     self.attn_to_k = _make_linear(dim, dim, bias=True)
     self.attn_to_v = _make_linear(dim, dim, bias=True)
     self.attn_q_norm = nn.LayerNorm(self.head_dim, eps=1e-5)
     self.attn_k_norm = nn.LayerNorm(self.head_dim, eps=1e-5)
     self.attn_proj = _make_linear(dim, dim, bias=True)
-    self.norm3 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+    self.norm3 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-5)
     self.conv_1 = nn.Conv1d(dim, dim, kernel_size=3, stride=1, padding=0)
     self.conv_norm = nn.LayerNorm(dim, eps=1e-5)
     self.conv_6 = nn.Conv1d(dim, dim, kernel_size=3, stride=1, padding=0)
-    self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+    self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-5)
     self.mlp_fc1 = _make_linear(dim, ffn_dim, bias=True)
     self.mlp_fc2 = _make_linear(ffn_dim, dim, bias=True)
 
@@ -608,9 +615,8 @@ class _FlowDitBlock(nn.Module):
     )
     q = self.attn_q_norm(q)
     k = self.attn_k_norm(k)
-    scores = torch.matmul(q, k.permute(0, 1, 3, 2)) * (
-        1.0 / math.sqrt(float(self.head_dim))
-    )
+    inv_sqrt_s = float(self.head_dim) ** -0.25
+    scores = torch.matmul(q * inv_sqrt_s, (k * inv_sqrt_s).permute(0, 1, 3, 2))
     probs = F.softmax(scores, dim=-1)
     attn_out = self.attn_proj(
         torch.matmul(probs, v).permute(0, 2, 1, 3).reshape(b, n, c_dim)
@@ -666,7 +672,7 @@ class _FlowDit(nn.Module):
         _FlowDitBlock(flow_dim, flow_heads, flow_ffn_dim)
         for _ in range(num_dit_blocks)
     ])
-    self.final_norm = nn.LayerNorm(flow_dim, elementwise_affine=False, eps=1e-6)
+    self.final_norm = nn.LayerNorm(flow_dim, elementwise_affine=False, eps=1e-5)
     self.final_adaLN_linear = _make_linear(  # pylint: disable=invalid-name
         flow_dim, 2 * flow_dim, bias=True
     )
@@ -726,8 +732,10 @@ class _FlowDit(nn.Module):
   def forward(self, mu: torch.Tensor) -> torch.Tensor:
     b, m, frames = mu.shape
     spk_n = self.default_spk_emb.to(dtype=mu.dtype, device=mu.device)
-    spk_n = spk_n / torch.clamp(
-        torch.norm(spk_n, dim=-1, keepdim=True), min=1e-12
+    spk_mean_sq = torch.mean(spk_n * spk_n, dim=-1, keepdim=True)
+    spk_n = spk_n * (
+        torch.rsqrt(torch.clamp(spk_mean_sq, min=1e-5))
+        * (1.0 / math.sqrt(float(spk_n.shape[-1])))
     )
     spks = self.spk_embed_affine_layer(spk_n).unsqueeze(-1).expand(b, m, frames)
     cond = torch.zeros_like(mu)
@@ -773,7 +781,7 @@ class _SnakeActivation(nn.Module):
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     alpha = self.alpha.reshape(1, -1, 1)
-    return x + (1.0 / (alpha + 1e-9)) * torch.pow(torch.sin(x * alpha), 2)
+    return x + (1.0 / (alpha + 1e-5)) * torch.pow(torch.sin(x * alpha), 2)
 
 
 class _HiFTResBlock(nn.Module):
@@ -957,23 +965,24 @@ class _HiFTGenerator(nn.Module):
     )
     rad_raw = f0.unsqueeze(-1) * (harm / 24000.0)
     rad = rad_raw - torch.floor(rad_raw)
-    phase_f = torch.cumsum(rad, dim=1).permute(0, 2, 1) * (
-        2.0 * math.pi * 480.0
-    ) + self.sine_rand_ini.to(dtype=mel.dtype, device=mel.device) * (
-        2.0 * math.pi
+    # Keep accumulated phase wrapped in `[0, 1)` cycles before multiplying by
+    # `2*pi` so FP16 preserves full fractional phase precision across all
+    # frames without breaking per-frame linear interpolation slope.
+    cycles_step = rad * 480.0
+    cycles_frac = cycles_step - torch.floor(cycles_step)
+    base = torch.cumsum(cycles_frac, dim=1).permute(0, 2, 1) + (
+        self.sine_rand_ini.to(dtype=mel.dtype, device=mel.device)
     )
+    base = base - torch.floor(base)
     lerp_w = self.lerp_w.to(dtype=mel.dtype, device=mel.device)
-    head = (
-        phase_f[:, :, :1].unsqueeze(-1).expand(b, 9, 1, 240).reshape(b, 9, 240)
+    head = base[:, :, :1].unsqueeze(-1).expand(b, 9, 1, 240).reshape(b, 9, 240)
+    mid_cycles = base[:, :, :-1].unsqueeze(-1) + (
+        cycles_step[:, 1:, :].permute(0, 2, 1).unsqueeze(-1) * lerp_w
     )
-    mid = (
-        phase_f[:, :, :-1].unsqueeze(-1) * (1.0 - lerp_w)
-        + phase_f[:, :, 1:].unsqueeze(-1) * lerp_w
-    ).reshape(b, 9, (t_mel - 1) * 480)
-    tail = (
-        phase_f[:, :, -1:].unsqueeze(-1).expand(b, 9, 1, 240).reshape(b, 9, 240)
-    )
-    phase = torch.cat([head, mid, tail], dim=2)
+    mid_cycles = mid_cycles - torch.floor(mid_cycles)
+    mid = mid_cycles.reshape(b, 9, (t_mel - 1) * 480)
+    tail = base[:, :, -1:].unsqueeze(-1).expand(b, 9, 1, 240).reshape(b, 9, 240)
+    phase = torch.cat([head, mid, tail], dim=2) * (2.0 * math.pi)
     sines = torch.sin(phase) * 0.1
     uv = (f0_up > 10.0).to(mel.dtype)
     noise_amp = uv * 0.003 + (1.0 - uv) * (0.1 / 3.0)
@@ -1015,7 +1024,7 @@ class _HiFTGenerator(nn.Module):
       x = (rb0 + rb1 + rb2) * (1.0 / 3.0)
 
     x = self.conv_post(F.leaky_relu(x))
-    mag = torch.clamp(torch.exp(x[:, :9, :]), max=100.0)
+    mag = torch.exp(torch.clamp(x[:, :9, :], max=4.6051702))
     sin_p = torch.sin(x[:, 9:, :])
     real = mag * torch.cos(sin_p)
     imag = mag * torch.sin(sin_p)

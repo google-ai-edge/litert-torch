@@ -122,9 +122,9 @@ class MiniCpmOTtsTransformerBlock(nn.Module):
       v_all = v_updated.reshape(
           b, cache_len, self.num_heads, self.head_dim
       ).permute(0, 2, 1, 3)
+      inv_sqrt_s = float(self.head_dim) ** -0.25
       scores = (
-          torch.matmul(q, k_all.permute(0, 1, 3, 2))
-          * (1.0 / math.sqrt(float(self.head_dim)))
+          torch.matmul(q * inv_sqrt_s, (k_all * inv_sqrt_s).permute(0, 1, 3, 2))
           + attn_mask
       )
       probs = F.softmax(scores, dim=-1)
@@ -135,8 +135,9 @@ class MiniCpmOTtsTransformerBlock(nn.Module):
       v = v_step.reshape(b, s, self.num_heads, self.head_dim).permute(
           0, 2, 1, 3
       )
-      scores = torch.matmul(q, k.permute(0, 1, 3, 2)) * (
-          1.0 / math.sqrt(float(self.head_dim))
+      inv_sqrt_s = float(self.head_dim) ** -0.25
+      scores = torch.matmul(
+          q * inv_sqrt_s, (k * inv_sqrt_s).permute(0, 1, 3, 2)
       )
       probs = F.softmax(scores, dim=-1)
       attn_out = torch.matmul(probs, v).permute(0, 2, 1, 3).reshape(b, s, d)
@@ -189,12 +190,17 @@ class MiniCpmOTtsProjectorModule(nn.Module):
   ) -> dict[str, torch.Tensor]:
     proj = self.linear2(F.relu(self.linear1(llm_hidden)))
     if self.normalize_projected_hidden:
-      norm_sq = torch.sum(proj * proj, dim=-1, keepdim=True)
-      proj = proj * torch.rsqrt(torch.clamp(norm_sq, min=1e-12))
+      # Equivalent to `proj / sqrt(sum(proj^2))` with `D`x sum headroom and
+      # FP16-safe epsilon (`1e-5` vs `1e-12` which flushes to 0 in FP16).
+      mean_sq = torch.mean(proj * proj, dim=-1, keepdim=True)
+      proj = proj * (
+          torch.rsqrt(torch.clamp(mean_sq, min=1e-5))
+          * (1.0 / math.sqrt(float(proj.shape[-1])))
+      )
     if token_id is None:
       return {"tts_cond": proj}
     has_hidden = (
-        torch.sum(llm_hidden * llm_hidden, dim=-1, keepdim=True) > 1e-12
+        torch.mean(llm_hidden * llm_hidden, dim=-1, keepdim=True) > 1e-5
     ).to(proj.dtype)
     safe_id = torch.clamp(token_id, min=0, max=self.num_text_tokens - 1)
     has_token = (
@@ -313,7 +319,7 @@ class MiniCpmOTtsDecoderModule(nn.Module):
         .reshape(1, 1, 1, self.tts_max_cache_len)
         .to(cond_emb.dtype)
     )
-    attn_mask = (1.0 - valid_mask) * (-1e9)
+    attn_mask = (1.0 - valid_mask) * (-1e4)
 
     new_kvs: list[torch.Tensor] = []
     for idx, layer in enumerate(self.layers):

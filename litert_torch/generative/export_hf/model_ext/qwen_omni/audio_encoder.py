@@ -39,13 +39,16 @@ class QwenOmniAudioEncoderWrapper(nn.Module):
        `[1, num_audio_tokens, output_dim]`, whereas HF takes 2D
        `[num_mel_bins, total_frames]` plus dynamic `feature_lens` and returns a
        `BaseModelOutputWithPooling` with 2D `last_hidden_state`.
-    2. Untraceable length-dependent preprocessing: upstream
-       `chunk_and_pad_features`, `get_valid_indices`, `get_pool_indices`, and
-       `get_audio_cu_seqlens` call `.tolist()`, `.nonzero()`, and
-       `pad_sequence`, which fail `torch.export`. Precomputing them for fixed
-       `chunk_frames` and passing them via HF v5's precomputed-kwarg hooks lets
-       `audio_tower(...)` run verbatim (convs, positional embeddings, all
-       transformer layers, stride-2 pooling, `ln_post`, and `proj`).
+    2. Untraceable length-dependent preprocessing and WebGPU-unsupported
+       pooling: upstream `chunk_and_pad_features`, `get_valid_indices`,
+       `get_pool_indices`, and `get_audio_cu_seqlens` call `.tolist()`,
+       `.nonzero()`, and `pad_sequence`, which fail `torch.export`, and
+       upstream stride-2 pooling indexes with `hidden_states[pool_indices]`
+       (emitting `tfl.gather_nd`, unsupported on WebGPU). Precomputing chunk
+       lengths and valid indices for fixed `chunk_frames` and inlining
+       `audio_tower`'s forward with static reshape+mean pooling reuses the
+       upstream convs, positional embeddings, transformer layers, `ln_post`,
+       and `proj` without `GATHER_ND`.
     3. Untraceable `cu_seqlens.tolist()` in `Qwen2_5OmniAudioAttention.forward`:
        the non-flash path splits Q/K/V using `(cu_seqlens[1:] - cu_seqlens[:-1])
        .tolist()`. Passing `cu_seqlens` as a static NumPy array resolves that to
@@ -107,17 +110,17 @@ class QwenOmniAudioEncoderWrapper(nn.Module):
         hf_qwen25_rt.get_valid_indices(chunk_lengths),
         persistent=False,
     )
-    self.register_buffer("_pool_indices", pool_indices, persistent=False)
 
   def forward(self, mel_features: torch.Tensor) -> torch.Tensor:
-    """Runs HF `audio_tower` with static chunking and precomputed index kwargs.
+    """Runs an inlined `audio_tower` forward with static chunking and pooling.
 
     Cannot call `audio_tower(mel_features, feature_lens)` directly because HF's
-    default path uses untraceable `.tolist()`/`.nonzero()` and expects 2D I/O.
+    default path uses untraceable `.tolist()`/`.nonzero()`, expects 2D I/O, and
+    performs stride-2 pooling via `hidden_states[pool_indices]` (`GATHER_ND`).
 
     Args:
-      mel_features: Mel spectrogram tensor of shape
-        `[1, num_mel_bins, chunk_frames]`.
+      mel_features: Mel spectrogram tensor of shape `[1, num_mel_bins,
+        chunk_frames]`.
 
     Returns:
       Audio feature embeddings of shape `[1, num_audio_tokens, output_dim]`.
@@ -135,11 +138,45 @@ class QwenOmniAudioEncoderWrapper(nn.Module):
           ],
           dim=0,
       )
-    out = self.audio_tower(
-        padded_feature=padded,
-        chunk_lengths=self._chunk_lengths,
-        valid_indices=self._valid_indices,
-        pool_indices=self._pool_indices,
-        cu_seqlens=self._cu_seqlens,
+    tower = self.audio_tower
+    padded_feature = padded.to(tower.conv1.weight.dtype)
+    padded_mask = (
+        (
+            torch.arange(padded_feature.shape[2], device=padded_feature.device)
+            < self._chunk_lengths.unsqueeze(1)
+        )
+        .unsqueeze(1)
+        .to(padded_feature.dtype)
     )
-    return out.last_hidden_state.unsqueeze(0)
+    padded_embed = F.gelu(tower.conv1(padded_feature)) * padded_mask
+    padded_embed = F.gelu(tower.conv2(padded_embed)).transpose(1, 2)
+    padded_embed = (
+        padded_embed
+        + tower.positional_embedding.positional_embedding[
+            : padded_embed.shape[1], :
+        ]
+        .unsqueeze(0)
+        .to(padded_embed.dtype)
+    )
+    hidden_states = torch.index_select(
+        padded_embed.reshape(-1, padded_embed.shape[-1]),
+        0,
+        self._valid_indices,
+    )
+    for encoder_layer in tower.layers:
+      layer_outputs = encoder_layer(
+          hidden_states,
+          cu_seqlens=self._cu_seqlens,
+          max_seqlen=None,
+      )
+      hidden_states = layer_outputs[0]
+
+    # Stride-2 average pooling via static reshape+mean avoids `tfl.gather_nd`
+    # emitted by upstream `hidden_states[pool_indices]` indexing.
+    hidden_states = (
+        hidden_states[: 2 * self.num_audio_tokens]
+        .reshape(self.num_audio_tokens, 2, -1)
+        .mean(dim=1)
+    )
+    hidden_states = tower.proj(tower.ln_post(hidden_states))
+    return hidden_states.unsqueeze(0)

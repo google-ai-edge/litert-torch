@@ -32,6 +32,7 @@ import transformers
 from litert_quantizer import qtyping
 from litert_quantizer import quantizer as quantizer_lib
 from litert_quantizer import recipe_manager as recipe_manager_lib
+
 try:
   from litert_lm_builder.runtime.proto import image_gen_model_type_pb2
   from litert_lm_builder.runtime.proto import text2image_metadata_pb2
@@ -105,7 +106,7 @@ class PromptEmbedder(nn.Module):
       self, input_ids: torch.Tensor, attention_mask: torch.Tensor
   ) -> torch.Tensor:
     b, s = input_ids.shape
-    mask_val = -1e9
+    mask_val = -1e4
     causal_np = np.triu(np.full((1, 1, s, s), mask_val, dtype=np.float32), k=1)
     causal_mask = torch.from_numpy(causal_np).to(input_ids.device)
     pad_mask = (1.0 - attention_mask.to(torch.float32)).reshape(
