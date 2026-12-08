@@ -33,7 +33,7 @@ def _get_dummy_gemma3_text_config():
       intermediate_size=128,
       attn_logit_softcapping=None,
       query_pre_attn_scalar=16,
-      sliding_window=None,
+      sliding_window=16,
       attention_dropout=0.0,
       hidden_activation="gelu_pytorch_tanh",
   )
@@ -242,7 +242,6 @@ class PatchTest(parameterized.TestCase):
     config = _get_dummy_gemma3_text_config()
     config.num_hidden_layers = 6
     config.vocab_size = 256
-    config.sliding_window = 16
     model = modeling_gemma3.Gemma3ForCausalLM(config).eval()
 
     input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
