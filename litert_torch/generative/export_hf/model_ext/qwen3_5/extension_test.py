@@ -149,6 +149,12 @@ class Qwen35ExtensionWeightsLoaderTest(parameterized.TestCase):
         self.ext.fused_weight_specs,
     )
 
+  def test_declares_gdn_extra_kwargs_keys(self):
+    self.assertCountEqual(
+        self.ext.extra_kwargs_keys,
+        ("use_fused_gdn", "gdn_mode", "gdn_use_fp32", "use_fused_gdn_block"),
+    )
+
   def test_deinterleaves_q_gate_and_permutes_partial_rope(self):
     loader = self._make_loader(use_qkv_norm_rope=True)
 

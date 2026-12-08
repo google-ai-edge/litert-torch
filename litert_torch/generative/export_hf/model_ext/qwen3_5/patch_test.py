@@ -543,6 +543,62 @@ class Qwen3_5PatchTest(parameterized.TestCase):
     torch.testing.assert_close(out_cache, out_legacy)
     self.assertFalse(torch.allclose(out_cache, out_uncached))
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="native_types",
+          extra_kwargs={
+              "use_fused_gdn": False,
+              "gdn_mode": 1,
+              "gdn_use_fp32": False,
+              "use_fused_gdn_block": False,
+          },
+      ),
+      dict(
+          testcase_name="cli_strings",
+          extra_kwargs={
+              "use_fused_gdn": "false",
+              "gdn_mode": "1",
+              "gdn_use_fp32": "0",
+              "use_fused_gdn_block": "false",
+          },
+      ),
+  )
+  def test_patch_qwen3_5_model_wires_gdn_extra_kwargs(
+      self, extra_kwargs: dict[str, Any]
+  ):
+    cfg = self._make_config()
+    model = modeling_qwen3_5_static.Qwen3_5StaticForCausalLM(cfg).eval()
+    export_config = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        extra_kwargs=extra_kwargs,
+    )
+
+    with patches_lib.patch_model(model, "qwen3_5", export_config):
+      linear_attn = model.model.layers[0].linear_attn
+      self.assertFalse(linear_attn.use_fused_gdn)
+      self.assertEqual(linear_attn.gdn_mode, 1)
+      self.assertFalse(linear_attn.use_fp32)
+      self.assertFalse(linear_attn.use_fused_gdn_block)
+
+  def test_patch_qwen3_5_model_rejects_invalid_gdn_extra_kwargs(self):
+    cfg = self._make_config()
+    model = modeling_qwen3_5_static.Qwen3_5StaticForCausalLM(cfg).eval()
+    bad_bool_config = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        extra_kwargs={"use_fused_gdn_block": "invalid"},
+    )
+    with self.assertRaisesRegex(ValueError, "use_fused_gdn_block"):
+      with patches_lib.patch_model(model, "qwen3_5", bad_bool_config):
+        pass
+
+    bad_int_config = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        extra_kwargs={"gdn_mode": True},
+    )
+    with self.assertRaisesRegex(ValueError, "gdn_mode"):
+      with patches_lib.patch_model(model, "qwen3_5", bad_int_config):
+        pass
+
 
 if __name__ == "__main__":
   absltest.main()

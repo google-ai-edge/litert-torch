@@ -16,6 +16,7 @@
 
 import contextlib
 from typing import Any
+from litert_torch.generative.export_hf.core import export_utils
 from litert_torch.generative.export_hf.core import fused_linear
 from litert_torch.generative.export_hf.experimental.composites import qkv_norm_rope as qkv_norm_rope_composite
 from litert_torch.generative.export_hf.experimental.composites import rope as rope_composite
@@ -460,14 +461,32 @@ def apply_qwen3_5_model_patches(
       export_config, "use_qkv_norm_rope_composite", False
   )
   extra_kwargs = getattr(export_config, "extra_kwargs", None) or {}
-  use_fused_gdn = extra_kwargs.get(
-      "use_fused_gdn", getattr(export_config, "use_fused_gdn", True)
+  use_fused_gdn = export_utils.parse_bool_flag(
+      extra_kwargs.get(
+          "use_fused_gdn", getattr(export_config, "use_fused_gdn", True)
+      ),
+      default=True,
+      flag_name="use_fused_gdn",
   )
-  gdn_mode = extra_kwargs.get(
-      "gdn_mode", getattr(export_config, "gdn_mode", 0)
+  use_fused_gdn_block = export_utils.parse_bool_flag(
+      extra_kwargs.get(
+          "use_fused_gdn_block",
+          getattr(export_config, "use_fused_gdn_block", True),
+      ),
+      default=True,
+      flag_name="use_fused_gdn_block",
   )
-  gdn_use_fp32 = extra_kwargs.get(
-      "gdn_use_fp32", getattr(export_config, "gdn_use_fp32", True)
+  gdn_mode = export_utils.parse_int_flag(
+      extra_kwargs.get("gdn_mode", getattr(export_config, "gdn_mode", 0)),
+      default=0,
+      flag_name="gdn_mode",
+  )
+  gdn_use_fp32 = export_utils.parse_bool_flag(
+      extra_kwargs.get(
+          "gdn_use_fp32", getattr(export_config, "gdn_use_fp32", True)
+      ),
+      default=True,
+      flag_name="gdn_use_fp32",
   )
   if "use_short_conv_composite" in extra_kwargs:
     use_short_conv = bool(extra_kwargs["use_short_conv_composite"])
@@ -480,14 +499,16 @@ def apply_qwen3_5_model_patches(
 
   def replace_modules(module: torch.nn.Module) -> None:
     if hasattr(module, "use_fused_gdn") and hasattr(module, "gdn_mode"):
-      module.use_fused_gdn = bool(use_fused_gdn)
-      module.gdn_mode = int(gdn_mode)
+      module.use_fused_gdn = use_fused_gdn
+      module.gdn_mode = gdn_mode
+    if hasattr(module, "use_fused_gdn_block"):
+      module.use_fused_gdn_block = use_fused_gdn_block
     if fuse_qkv and hasattr(module, "fuse_zba_projections"):
       # GatedDeltaNet: fuse the z/b/a input projections into one matmul.
       module.fuse_zba_projections()
       replaced_modules.append((module, "in_proj_zba", None))
     if hasattr(module, "use_fp32"):
-      module.use_fp32 = bool(gdn_use_fp32)
+      module.use_fp32 = gdn_use_fp32
     if hasattr(module, "use_short_conv_composite"):
       module.use_short_conv_composite = bool(use_short_conv)
     for child_name, child in module.named_children():

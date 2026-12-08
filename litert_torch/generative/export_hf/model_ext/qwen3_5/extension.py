@@ -183,6 +183,12 @@ class Qwen3_5Extension(extension_lib.ModelExtension):  # pylint: disable=invalid
   """Built-in extension for Qwen3.5 hybrid linear-attention LLMs."""
 
   model_types = ('qwen3_5', 'qwen3_5_text', 'qwen3_5_moe', 'qwen3_5_moe_text')
+  extra_kwargs_keys = (
+      'use_fused_gdn',
+      'gdn_mode',
+      'gdn_use_fp32',
+      'use_fused_gdn_block',
+  )
   fused_weight_specs = (
       extension_lib.FusedWeightSpec(
           'in_proj_zba', ('in_proj_z', 'in_proj_b', 'in_proj_a'), dim=0
