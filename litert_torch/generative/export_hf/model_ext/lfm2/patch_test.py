@@ -594,6 +594,59 @@ class PatchTest(parameterized.TestCase):
     self.assertEqual(cache_legacy.update_calls, 1)
     torch.testing.assert_close(attn_out_new, attn_out_legacy)
 
+  def test_short_conv_exports_with_dynamic_seq_len(self):
+    config = _get_dummy_lfm2_config()
+    conv = patch.short_conv_lib.Lfm2ShortConv(config, layer_idx=0).eval()
+    state_shape = (1, config.conv_L_cache - 1, config.hidden_size)
+
+    class _DummyLayer:
+
+      def __init__(self, conv_states):
+        self.conv_states = conv_states
+
+    class _DummyCache:
+
+      def __init__(self, conv_states):
+        self.layers = [_DummyLayer(conv_states)]
+
+    class _Wrapper(torch.nn.Module):
+
+      def __init__(self, module):
+        super().__init__()
+        self.module = module
+
+      def forward(self, hidden_states, conv_state, cache_position):
+        cache = _DummyCache(conv_state)
+        out = self.module(
+            hidden_states=hidden_states,
+            past_key_values=cache,
+            cache_position=cache_position,
+        )
+        return out, cache.layers[0].conv_states
+
+    wrapper = _Wrapper(conv).eval()
+    seq_dim = torch.export.Dim("seq_len", min=1, max=32)
+    sample_x = torch.randn(1, 6, config.hidden_size)
+    sample_state = torch.randn(state_shape)
+    sample_pos = torch.arange(6, dtype=torch.int32)
+    exported = torch.export.export(
+        wrapper,
+        (sample_x, sample_state, sample_pos),
+        dynamic_shapes=({1: seq_dim}, None, {0: seq_dim}),
+    )
+
+    for length in (1, 2, 5):
+      x = torch.randn(1, length, config.hidden_size)
+      state = torch.randn(state_shape)
+      pos = torch.arange(length, dtype=torch.int32)
+      with torch.no_grad():
+        expected_out, expected_state = wrapper(x, state, pos)
+        actual_out, actual_state = exported.module()(x, state, pos)
+      torch.testing.assert_close(actual_out, expected_out, rtol=1e-5, atol=1e-5)
+      torch.testing.assert_close(
+          actual_state, expected_state, rtol=1e-5, atol=1e-5
+      )
+
 
 if __name__ == "__main__":
 
