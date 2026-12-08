@@ -619,7 +619,6 @@ class TestConverterV2(googletest.TestCase):
       zero_point: int,
       expected_params_bytes: int,
       rows: int | None = None,
-      check_outputs: bool = True,
       extra_loaders: dict[str, torch.Tensor] | None = None,
   ):
     """Converts `x @ dequantize(w[:rows]).T` and checks params.bin and outputs.
@@ -630,7 +629,6 @@ class TestConverterV2(googletest.TestCase):
       zero_point: The zero point of the dequantize.
       expected_params_bytes: The expected size of params.bin.
       rows: If set, slices the first `rows` rows of `w` before dequantizing.
-      check_outputs: Whether to compare the outputs with the eager module.
       extra_loaders: More weights loader values for `weight` to stream from,
         by subtest name (e.g. `w` already packed).
     """
@@ -677,10 +675,9 @@ class TestConverterV2(googletest.TestCase):
             os.path.getsize(os.path.join(export_dir, "params.bin")),
             expected_params_bytes,
         )
-        if check_outputs:
-          np.testing.assert_allclose(
-              edge_model(x.numpy()), expected, rtol=1e-3, atol=1e-3
-          )
+        np.testing.assert_allclose(
+            edge_model(x.numpy()), expected, rtol=1e-3, atol=1e-3
+        )
 
   def test_subbyte_quant_weights_are_packed(self):
     """Tests that i4/i2 dequantized weights are bit-packed in params.bin."""
@@ -739,14 +736,72 @@ class TestConverterV2(googletest.TestCase):
 
   def test_ui4_quant_weights_are_packed(self):
     """Tests that ui8 parameters dequantized as ui4 are bit-packed."""
-    # Only checks params.bin: ui4 `quant.dequantize` with a nonzero zero point
-    # doesn't match the eager reference even for unpacked weights.
     self._check_subbyte_linear(
         torch.randint(0, 16, (16, 32), dtype=torch.uint8),
         "ui4",
         8,
         expected_params_bytes=16 * 32 // 2,
-        check_outputs=False,
+    )
+
+  def test_quantize_and_dequantize_nonzero_zero_point(self):
+    """Tests eager-vs-converted parity for quant.quantize with nonzero zp."""
+    # Per-axis i8 quantize -> dequantize with multi-element zero_point along
+    # quantization_dimension=1.
+    scales = [0.05, 0.1, 0.2, 0.25]
+    zps = [-10, 5, 12, -3]
+    attrs = lower_torchao_pass._get_quant_composite_attributes(  # pylint: disable=protected-access
+        scale=scales,
+        zero_point=zps,
+        dtype="i8",
+        quant_dimension=1,
+        narrow_range=False,
+    )
+    q_fn = lower_torchao_pass._create_quantize_function(attrs)  # pylint: disable=protected-access
+    dq_fn = lower_torchao_pass._create_dequantize_function(attrs)  # pylint: disable=protected-access
+
+    class PerAxisQDQ(nn.Module):
+
+      def forward(self, x):
+        return dq_fn(q_fn(x))
+
+    x = torch.tensor(
+        [[-20.0, 0.3, -1.0, 40.0], [1.2, -15.0, 25.0, 0.5]], dtype=torch.float32
+    )
+    mod = PerAxisQDQ().eval()
+    with torch.no_grad():
+      expected = mod(x).numpy()
+    edge_model = converter_v2.convert(mod, (x,))
+    np.testing.assert_allclose(
+        edge_model(x.numpy()), expected, rtol=1e-5, atol=1e-5
+    )
+
+    # Eager sub-byte bounds (ui4 [0, 15] and narrow-range i4 [-7, 7]).
+    ui4_q = lower_torchao_pass._create_quantize_function(  # pylint: disable=protected-access
+        lower_torchao_pass._get_quant_composite_attributes(  # pylint: disable=protected-access
+            scale=[0.1],
+            zero_point=[8],
+            dtype="ui4",
+            quant_dimension=None,
+            narrow_range=False,
+        )
+    )
+    np.testing.assert_array_equal(
+        ui4_q(torch.tensor([-5.0, 0.0, 5.0])).numpy(),
+        np.array([0, 8, 15], dtype=np.int8),
+    )
+
+    i4_q = lower_torchao_pass._create_quantize_function(  # pylint: disable=protected-access
+        lower_torchao_pass._get_quant_composite_attributes(  # pylint: disable=protected-access
+            scale=[0.1],
+            zero_point=[0],
+            dtype="i4",
+            quant_dimension=None,
+            narrow_range=True,
+        )
+    )
+    np.testing.assert_array_equal(
+        i4_q(torch.tensor([-5.0, 0.0, 5.0])).numpy(),
+        np.array([-7, 0, 7], dtype=np.int8),
     )
 
   def test_small_subbyte_quant_weight_is_not_packed(self):

@@ -593,6 +593,23 @@ def _register_quant_attrs(attrs: dict[str, Any]) -> str:
   return attr_id
 
 
+_QUANT_BOUNDS: dict[str, tuple[float, float]] = {
+    "i2": (-2.0, 1.0),
+    "i4": (-8.0, 7.0),
+    "ui4": (0.0, 15.0),
+    "ui8": (0.0, 255.0),
+    "i16": (-32768.0, 32767.0),
+}
+
+
+def _quant_bounds(dtype_str: str, narrow_range: bool) -> tuple[float, float]:
+  """Returns `(min_v, max_v)` quantization bounds for `dtype_str`."""
+  min_v, max_v = _QUANT_BOUNDS.get(dtype_str, (-128.0, 127.0))
+  if narrow_range and min_v < 0:
+    min_v += 1.0
+  return min_v, max_v
+
+
 @torch.library.impl(
     _torch_library.LITERT_TORCH_LIB,
     "quant_composite",
@@ -603,30 +620,33 @@ def _quant_composite(
 ) -> torch.Tensor:
   """Functional eager-mode implementation of `quant_composite`."""
   attr = _QUANT_ATTR_CACHE.get(attr_json, {})
+
+  def _param_tensor(values: list[Any], q_dim: Any) -> torch.Tensor:
+    t = torch.tensor(values, dtype=torch.float32, device=x.device)
+    if q_dim is not None and x.ndim > 1 and t.numel() > 1:
+      shape = [1] * x.ndim
+      shape[q_dim] = t.numel()
+      t = t.view(shape)
+    return t
+
   if name == "quant.dequantize":
     scale = attr.get("scale", [])
     if scale:
-      scale_t = torch.tensor(scale, dtype=torch.float32, device=x.device)
       q_dim = attr.get("quantization_dimension", 0)
-      if q_dim is not None and x.ndim > 1 and scale_t.numel() > 1:
-        shape = [1] * x.ndim
-        shape[q_dim] = scale_t.numel()
-        scale_t = scale_t.view(shape)
-      return x.to(torch.float32) * scale_t
+      scale_t = _param_tensor(scale, q_dim)
+      zp = attr.get("zero_point", [])
+      x_f = x.to(torch.float32)
+      if any(zp):
+        x_f = x_f - _param_tensor(zp, q_dim)
+      return x_f * scale_t
     return x.to(torch.float32)
   if name == "quant.fake_quant":
     scale = attr.get("scale", [])
     if scale:
       scale_t = torch.tensor(scale, dtype=torch.float32, device=x.device)
-      dtype_str = attr.get("dtype", "i8")
-      bounds = {
-          "i2": (-2.0, 1.0),
-          "i4": (-8.0, 7.0),
-          "ui4": (0.0, 15.0),
-          "ui8": (0.0, 255.0),
-          "i16": (-32768.0, 32767.0),
-      }
-      min_v, max_v = bounds.get(dtype_str, (-128.0, 127.0))
+      min_v, max_v = _quant_bounds(
+          attr.get("dtype", "i8"), attr.get("narrow_range", False)
+      )
       if "scale_shape" in attr and scale_t.numel() > 1:
         scale_t = scale_t.view(attr["scale_shape"])
       if scale_t.ndim == x.ndim and any(
@@ -650,15 +670,14 @@ def _quant_composite(
         "i32": torch.int32,
     }.get(dtype_str, torch.int8)
     if scale:
-      scale_t = torch.tensor(scale, dtype=torch.float32, device=x.device)
       q_dim = attr.get("quantization_dimension", 0)
-      if q_dim is not None and x.ndim > 1 and scale_t.numel() > 1:
-        shape = [1] * x.ndim
-        shape[q_dim] = scale_t.numel()
-        scale_t = scale_t.view(shape)
-      bounds = {"ui8": (0.0, 255.0), "i16": (-32768.0, 32767.0)}
-      min_v, max_v = bounds.get(dtype_str, (-128.0, 127.0))
-      return torch.clamp(torch.round(x / scale_t), min_v, max_v).to(torch_dtype)
+      scale_t = _param_tensor(scale, q_dim)
+      zp = attr.get("zero_point", [])
+      q_val = x / scale_t
+      if any(zp):
+        q_val = q_val + _param_tensor(zp, q_dim)
+      min_v, max_v = _quant_bounds(dtype_str, attr.get("narrow_range", False))
+      return torch.clamp(torch.round(q_val), min_v, max_v).to(torch_dtype)
     return x.to(torch_dtype)
   return x
 
