@@ -907,10 +907,7 @@ class LitertLmNpuCompilerTest(parameterized.TestCase):
     # Verify repacked model.toml has backend_constraint removed from audio_encoder_hw
     import io
 
-    try:
-      import tomllib
-    except ImportError:
-      import tomli as tomllib
+    import tomllib
     from litert_lm_builder import litertlm_peek
 
     dump_dir = os.path.join(self.test_dir, 'output_unpacked')

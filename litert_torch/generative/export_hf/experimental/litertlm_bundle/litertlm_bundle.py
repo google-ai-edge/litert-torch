@@ -18,11 +18,7 @@ import io
 import json
 import os
 import pathlib
-
-try:
-  import tomllib
-except ImportError:
-  import tomli as tomllib
+import tomllib
 from typing import Any, BinaryIO, cast
 import zlib
 
