@@ -101,7 +101,7 @@ setup(
         "tabulate",
         "torch>=2.4.0,<2.16.0",
         "ai-edge-litert[model-utils]>=2.4.1,<2.5.0",
-        "ai-edge-quantizer==0.12.*",
+        "litert-quantizer==0.12.*",
         "litert-converter==0.6.*",
         "torchao>=0.17.0",
         "jax",
