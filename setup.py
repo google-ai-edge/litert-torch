@@ -92,7 +92,10 @@ setup(
     python_requires=">=3.10",
     install_requires=[
         "absl-py",
-        "numpy",
+        # TODO: Remove the numpy<2.6 pin once tf-nightly supports numpy 2.6.
+        # `pip install --pre` pulls in numpy 2.6.0rc1, where np.issubdtype is a
+        # builtin and breaks `import tensorflow`.
+        "numpy<2.6",
         "scipy",
         "safetensors",
         "huggingface_hub",
