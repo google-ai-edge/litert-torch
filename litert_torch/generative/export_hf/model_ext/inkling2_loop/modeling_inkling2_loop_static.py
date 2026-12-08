@@ -39,6 +39,7 @@ from typing import Any, cast
 from litert_torch.backend.torch_tfl import _ops as _
 from litert_torch.generative.custom_ops import bmm_4d as bmm_lib
 from litert_torch.generative.layers import moe as moe_lib
+from litert_torch.generative.layers import normalization as norm_lib
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -243,21 +244,28 @@ class Inkling2LoopConfig(transformers.PretrainedConfig):
 
 
 class Inkling2LoopUnweightedRMSNorm(nn.Module):
-  """Parameter-free RMSNorm computed in fp32."""
+  """RMSNorm without learned scale, lowered via fused `odml.rms_norm`."""
 
-  def __init__(self, eps: float = 1e-6):
+  def __init__(self, hidden_size: int, eps: float = 1e-6):
     super().__init__()
     self.eps = eps
+    self.register_buffer(
+        "ones", torch.ones(hidden_size, dtype=torch.float32), persistent=False
+    )
 
   def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     input_dtype = hidden_states.dtype
-    x = hidden_states.float()
-    x = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + self.eps)
-    return x.to(input_dtype)
+    out = norm_lib.rms_norm_with_hlfb(
+        hidden_states.float(),
+        self.ones.float(),
+        self.eps,
+        torch.ones(1, dtype=torch.float32, device=hidden_states.device),
+    )
+    return out.to(input_dtype)
 
 
 class Inkling2LoopRMSNorm(nn.Module):
-  """Standard T5-style RMSNorm computed in fp32."""
+  """Standard T5-style RMSNorm lowered via fused `odml.rms_norm`."""
 
   def __init__(self, hidden_size: int, eps: float = 1e-6):
     super().__init__()
@@ -266,10 +274,13 @@ class Inkling2LoopRMSNorm(nn.Module):
 
   def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     input_dtype = hidden_states.dtype
-    x = hidden_states.float()
-    variance = x.square().mean(dim=-1, keepdim=True)
-    x = x * torch.rsqrt(variance + self.variance_epsilon)
-    return (self.weight.float() * x).to(input_dtype)
+    out = norm_lib.rms_norm_with_hlfb(
+        hidden_states.float(),
+        self.weight.float(),
+        self.variance_epsilon,
+        torch.ones(1, dtype=torch.float32, device=hidden_states.device),
+    )
+    return out.to(input_dtype)
 
 
 class Inkling2LoopSoftcap(nn.Module):
@@ -291,15 +302,16 @@ class Inkling2LoopMessageGate(nn.Module):
 
   def __init__(self, config: Inkling2LoopTextConfig):
     super().__init__()
-    self.norm = Inkling2LoopUnweightedRMSNorm(eps=config.rms_norm_eps)
+    self.hidden_size = config.hidden_size
+    self.norm = Inkling2LoopUnweightedRMSNorm(
+        config.hidden_size, eps=config.rms_norm_eps
+    )
     self.down_proj = nn.Linear(
         2 * config.hidden_size, config.loop_gate_rank, bias=False
     )
-    self.forget_gate_proj = nn.Linear(
-        config.loop_gate_rank, config.hidden_size, bias=False
-    )
-    self.message_gate_proj = nn.Linear(
-        config.loop_gate_rank, config.hidden_size, bias=False
+    # Fused `[forget_gate_proj; message_gate_proj]` halves FC and TANH ops.
+    self.gate_proj = nn.Linear(
+        config.loop_gate_rank, 2 * config.hidden_size, bias=False
     )
 
   def forward(
@@ -308,17 +320,11 @@ class Inkling2LoopMessageGate(nn.Module):
     h_f32 = hidden_states.float()
     m_f32 = message.float()
     gate_in = torch.cat([self.norm(h_f32), self.norm(m_f32)], dim=-1)
-    gate_h = self.down_proj(gate_in.to(self.down_proj.weight.dtype)).float()
-    forget_gate = torch.tanh(
-        self.forget_gate_proj(
-            gate_h.to(self.forget_gate_proj.weight.dtype)
-        ).float()
+    gate_h = self.down_proj(gate_in.to(self.down_proj.weight.dtype))
+    gates = torch.tanh(
+        self.gate_proj(gate_h.to(self.gate_proj.weight.dtype)).float()
     )
-    message_gate = torch.tanh(
-        self.message_gate_proj(
-            gate_h.to(self.message_gate_proj.weight.dtype)
-        ).float()
-    )
+    forget_gate, message_gate = gates.split(self.hidden_size, dim=-1)
     return (1.0 - forget_gate) * h_f32 + message_gate * m_f32
 
 
@@ -335,22 +341,22 @@ class Inkling2LoopBlockAttentionResidual(nn.Module):
         else (num_queries, config.hidden_size)
     )
     self.query = nn.Parameter(torch.zeros(*shape, dtype=torch.float32))
-    self.norm = Inkling2LoopUnweightedRMSNorm(eps=1e-6)
+    self.norm = Inkling2LoopUnweightedRMSNorm(config.hidden_size, eps=1e-6)
 
   def forward(
       self,
-      block_states_list: list[torch.Tensor],
+      normed_blocks_stack: torch.Tensor | None,
       partial_block_states: torch.Tensor,
   ) -> tuple[torch.Tensor, ...]:
-    # Stack all source blocks + current partial state -> [B, T, N_src, D].
-    sources = [b.float() for b in block_states_list]
-    sources.append(partial_block_states.float())
-    if len(sources) == 1:
-      normed = self.norm(sources[0])
-      return tuple(normed for _ in range(self.num_queries))
+    # Reuse already-normalized immutable block stack `[B, T, K, D]` and only
+    # normalize the single active partial state `[B, T, D]`.
+    normed_partial = self.norm(partial_block_states.float())
+    if normed_blocks_stack is None:
+      return tuple(normed_partial for _ in range(self.num_queries))
 
-    stacked = torch.stack(sources, dim=2)  # [B, T, N_src, D]
-    normed = self.norm(stacked)
+    normed = torch.cat(
+        [normed_blocks_stack, normed_partial.unsqueeze(2)], dim=2
+    )  # [B, T, N_src, D]
     scale = self.hidden_size**-0.5
 
     if self.num_queries == 1:
@@ -368,44 +374,58 @@ class Inkling2LoopBlockAttentionResidual(nn.Module):
 
 
 class Inkling2LoopMessageAttentionResidual(nn.Module):
-  """Retrieves 4 cross-pass messages `[Q, K, V, MLP]` from prior pass blocks."""
+  """Retrieves 4 cross-pass messages `[Q, K, V, MLP]` for all loop layers."""
 
   def __init__(self, config: Inkling2LoopTextConfig):
     super().__init__()
-    num_loop_layers = (
+    self.num_loop_layers = (
         config.loop_layer_index_end - config.loop_layer_index_start
     )
     self.hidden_size = config.hidden_size
-    # One `[4, D]` parameter per loop layer avoids constant-input SLICE ops
-    # that ML Drift GPU delegates reject.
-    self.queries = nn.ParameterList([
-        nn.Parameter(torch.zeros(4, config.hidden_size, dtype=torch.float32))
-        for _ in range(num_loop_layers)
-    ])
-    self.norm = Inkling2LoopUnweightedRMSNorm(eps=1e-6)
+    # Flattened `[4 * L, D]` queries compute all loop layers' cross-pass
+    # messages in a single batched FC + softmax + matmul per pass.
+    self.all_queries = nn.Parameter(
+        torch.zeros(
+            self.num_loop_layers * 4, config.hidden_size, dtype=torch.float32
+        )
+    )
+    self.norm = Inkling2LoopUnweightedRMSNorm(config.hidden_size, eps=1e-6)
 
   def forward(
       self,
-      previous_block_states_list: list[torch.Tensor],
+      prev_normed_blocks_stack: torch.Tensor | None,
       previous_hidden_states: torch.Tensor,
-      loop_layer_idx: int,
-  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    sources = [b.float() for b in previous_block_states_list]
-    sources.append(previous_hidden_states.float())
-    if len(sources) == 1:
-      normed = self.norm(sources[0])
-      return (normed, normed, normed, normed)
-    stacked = torch.stack(sources, dim=2)  # [B, T, N_src, D]
-    normed = self.norm(stacked)
-    q = self.queries[loop_layer_idx].float()  # [4, D]
-    logits = F.linear(normed, q) * (self.hidden_size**-0.5)  # [B, T, N_src, 4]
-    weights = F.softmax(logits, dim=2)  # [B, T, N_src, 4]
-    out = torch.matmul(weights.transpose(-2, -1), normed)  # [B, T, 4, D]
-    return (out[:, :, 0, :], out[:, :, 1, :], out[:, :, 2, :], out[:, :, 3, :])
+  ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    normed_prev = self.norm(previous_hidden_states.float())
+    if prev_normed_blocks_stack is None:
+      return [
+          (normed_prev, normed_prev, normed_prev, normed_prev)
+          for _ in range(self.num_loop_layers)
+      ]
+    normed = torch.cat(
+        [prev_normed_blocks_stack, normed_prev.unsqueeze(2)], dim=2
+    )  # [B, T, N_src, D]
+    logits = F.linear(normed, self.all_queries.float()) * (
+        self.hidden_size**-0.5
+    )  # [B, T, N_src, 4 * L]
+    weights = F.softmax(logits, dim=2)  # [B, T, N_src, 4 * L]
+    out = torch.matmul(weights.transpose(-2, -1), normed)  # [B, T, 4 * L, D]
+    msgs: list[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = []
+    for i in range(self.num_loop_layers):
+      base = i * 4
+      msgs.append((
+          out[:, :, base, :],
+          out[:, :, base + 1, :],
+          out[:, :, base + 2, :],
+          out[:, :, base + 3, :],
+      ))
+    return msgs
 
 
 class Inkling2LoopL2Clip(nn.Module):
-  """Clips per-head L2 norm to `threshold`."""
+  """Clips per-head L2 norm to `threshold` with FP16-safe max-abs scaling."""
 
   def __init__(self, threshold: float):
     super().__init__()
@@ -414,13 +434,16 @@ class Inkling2LoopL2Clip(nn.Module):
   def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     input_dtype = hidden_states.dtype
     x = hidden_states.float()
-    norm = torch.sqrt(x.square().sum(dim=-1, keepdim=True))
-    scale = (self.threshold / (norm + 1e-6)).clamp(max=1.0)
-    return (x * scale).to(input_dtype)
+    max_abs = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-4)
+    x_scaled = x / max_abs
+    norm = max_abs * torch.sqrt(x_scaled.square().sum(dim=-1, keepdim=True))
+    return (x * (self.threshold / norm.clamp(min=self.threshold))).to(
+        input_dtype
+    )
 
 
 class Inkling2LoopScaledL2Clip(nn.Module):
-  """Per-head learned scale followed by L2 norm clipping."""
+  """Per-head learned scale followed by FP16-safe L2 norm clipping."""
 
   def __init__(self, num_heads: int, head_dim: int, threshold: float):
     super().__init__()
@@ -435,9 +458,12 @@ class Inkling2LoopScaledL2Clip(nn.Module):
     del position_ids
     input_dtype = hidden_states.dtype
     x = hidden_states.float() * self.scale.float()
-    norm = torch.sqrt(x.square().sum(dim=-1, keepdim=True))
-    clip_scale = (self.threshold / (norm + 1e-6)).clamp(max=1.0)
-    return (x * clip_scale).to(input_dtype)
+    max_abs = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-4)
+    x_scaled = x / max_abs
+    norm = max_abs * torch.sqrt(x_scaled.square().sum(dim=-1, keepdim=True))
+    return (x * (self.threshold / norm.clamp(min=self.threshold))).to(
+        input_dtype
+    )
 
 
 class Inkling2LoopLogScale(nn.Module):
@@ -486,13 +512,11 @@ class Inkling2LoopLogScaledL2Clip(nn.Module):
 
 
 class Inkling2LoopRelativePositionBias(nn.Module):
-  """Learned relative position bias factorized via 1D `tfl.gather` for GPU.
+  """Learned relative position bias via `F.linear` + 1D `tfl.gather` for GPU.
 
-  Mathematically identical to `(relative_states @ proj).gather(-1, dist)`:
-  gathering `proj.T` (`[rel_extent, d_rel]`) along axis 0 with 1D indices
-  `dist.clamp(0, rel_extent - 1).reshape(-1)` uses standard `tfl.gather`
-  instead of 4D `tfl.gather_nd`, keeping the entire attention block on ML Drift
-  GPU across all 5 GPU backends.
+  Computes `rel_logits = rel_states @ proj` (`[B, T, H, rel_extent]`, 4x fewer
+  FLOPs than multiplying against the full cache length) and gathers with 1D
+  `tfl.gather` (zero `GATHER_ND` and zero BF16 constant gathers).
   """
 
   def __init__(
@@ -501,13 +525,16 @@ class Inkling2LoopRelativePositionBias(nn.Module):
       num_heads: int,
       rel_extent: int,
       log_scaling: bool,
+      include_linear: bool = True,
   ):
     super().__init__()
     self.num_heads = num_heads
     self.d_rel = config.d_rel
     self.rel_extent = rel_extent
-    self.linear = nn.Linear(
-        config.hidden_size, num_heads * config.d_rel, bias=False
+    self.linear: nn.Linear | None = (
+        nn.Linear(config.hidden_size, num_heads * config.d_rel, bias=False)
+        if include_linear
+        else None
     )
     if log_scaling:
       self.norm: nn.Module = Inkling2LoopLogScaledL2Clip(
@@ -517,8 +544,7 @@ class Inkling2LoopRelativePositionBias(nn.Module):
       self.norm = Inkling2LoopScaledL2Clip(
           num_heads, config.d_rel, config.rel_l2_clip_threshold
       )
-    # Stored pre-transposed as `[rel_extent, d_rel]` so `tfl.gather` reads it
-    # directly without any constant-input TRANSPOSE op.
+    # Stored pre-transposed as `[rel_extent, d_rel]` for `F.linear`.
     self.proj_t = nn.Parameter(torch.empty(rel_extent, config.d_rel))
 
   def forward(
@@ -526,31 +552,58 @@ class Inkling2LoopRelativePositionBias(nn.Module):
       hidden_states: torch.Tensor,
       relative_distance: torch.Tensor,
       position_ids: torch.Tensor,
+      rel_raw: torch.Tensor | None = None,
+      precomputed_rel: tuple[torch.Tensor, torch.Tensor] | None = None,
   ) -> torch.Tensor:
     # hidden_states: [B, T, D]; relative_distance: [T, S] int32.
     batch_size, seq_len, _ = hidden_states.shape
     cache_len = relative_distance.shape[1]
 
-    rel_states = self.linear(hidden_states).view(
-        batch_size, seq_len, self.num_heads, self.d_rel
-    )
+    if rel_raw is None:
+      assert self.linear is not None
+      rel_raw = self.linear(hidden_states)
+    rel_states = rel_raw.view(batch_size, seq_len, self.num_heads, self.d_rel)
     rel_states = self.norm(rel_states, position_ids)  # [B, T, H, d_rel]
 
-    # 1D tfl.gather on [rel_extent, d_rel] -> [T * S, d_rel].
-    clamped = relative_distance.clamp(0, self.rel_extent - 1).to(torch.int32)
-    flat_idx = clamped.reshape(-1)
-    gathered_proj = torch.ops.tfl.gather(self.proj_t.float(), flat_idx, 0)
-    gathered_proj = gathered_proj.view(1, seq_len, cache_len, self.d_rel)
+    # [B, T, H, d_rel] @ [d_rel, rel_extent] -> [B, T, H, rel_extent].
+    rel_logits = F.linear(rel_states.to(self.proj_t.dtype), self.proj_t).float()
 
-    # [B, T, H, d_rel] @ [1, T, d_rel, S] -> [B, T, H, S] -> [B, H, T, S].
-    position_bias = torch.matmul(
-        rel_states.float(), gathered_proj.float().transpose(-2, -1)
-    ).transpose(1, 2)
+    if precomputed_rel is not None:
+      flat_idx, valid_mask = precomputed_rel
+    else:
+      clamped = relative_distance.clamp(0, self.rel_extent - 1).to(torch.int32)
+      if seq_len == 1:
+        flat_idx = clamped.reshape(-1)
+      else:
+        row_offsets = (
+            torch.arange(
+                seq_len, device=clamped.device, dtype=torch.int32
+            ).unsqueeze(1)
+            * self.rel_extent
+        )
+        flat_idx = (row_offsets + clamped).reshape(-1)
+      valid_dist = (relative_distance >= 0) & (
+          relative_distance < self.rel_extent
+      )
+      valid_mask = valid_dist.view(1, 1, seq_len, cache_len)
 
-    valid_dist = (relative_distance >= 0) & (
-        relative_distance < self.rel_extent
-    )
-    valid_mask = valid_dist.view(1, 1, seq_len, cache_len)
+    if seq_len == 1:
+      # 1D gather along axis 3: [1, 1, H, rel_extent] -> [1, 1, H, S].
+      # Keep [1, 1, H, S] without an extra transpose; attention reshapes once
+      # into [1, K, G, S].
+      position_bias = torch.ops.tfl.gather(rel_logits, flat_idx, 3)
+      valid_mask = valid_mask.view(1, 1, 1, cache_len)
+    else:
+      # Flatten `[T, rel_extent, H]` -> `[T * rel_extent, H]`, 1D gather along
+      # axis 0 -> `[T * S, H]` -> `[1, H, T, S]`.
+      rel_flat = rel_logits.transpose(2, 3).reshape(
+          seq_len * self.rel_extent, self.num_heads
+      )
+      gathered = torch.ops.tfl.gather(rel_flat, flat_idx, 0)
+      position_bias = gathered.view(
+          1, seq_len, cache_len, self.num_heads
+      ).permute(0, 3, 1, 2)
+
     return torch.where(
         valid_mask, position_bias, torch.zeros_like(position_bias)
     ).to(rel_states.dtype)
@@ -654,6 +707,7 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
       conv_kernel_size: int,
       layer_idx: int,
       conv_idx: int,
+      include_weight_proj: bool = True,
   ):
     super().__init__()
     self.hidden_size = hidden_size
@@ -668,18 +722,21 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
     self.static_taps = nn.ParameterList([
         nn.Parameter(torch.zeros(hidden_size)) for _ in range(conv_kernel_size)
     ])
-    self.weight_proj = nn.Linear(
-        input_size, num_heads * conv_kernel_size, bias=False
+    self.weight_proj: nn.Linear | None = (
+        nn.Linear(input_size, num_heads * conv_kernel_size, bias=False)
+        if include_weight_proj
+        else None
     )
 
   def forward(
       self,
       hidden_states: torch.Tensor,
-      dynamic_input: torch.Tensor,
+      dynamic_input: torch.Tensor | None = None,
       cache: Any = None,
       valid_mask: torch.Tensor | None = None,
       num_valid_tokens: torch.Tensor | None = None,
       cache_offset: int = 0,
+      dyn_w_raw: torch.Tensor | None = None,
   ) -> torch.Tensor:
     cache_layer_idx = self.layer_idx + cache_offset
     input_dtype = hidden_states.dtype
@@ -688,11 +745,10 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
     state_len = k - 1
 
     # Dynamic weights: [B, T, H_kv, K] (rank 4).
-    dyn_w = (
-        self.weight_proj(dynamic_input)
-        .float()
-        .view(batch_size, seq_len, self.num_heads, k)
-    )
+    if dyn_w_raw is None:
+      assert self.weight_proj is not None and dynamic_input is not None
+      dyn_w_raw = self.weight_proj(dynamic_input)
+    dyn_w = dyn_w_raw.float().view(batch_size, seq_len, self.num_heads, k)
 
     x_f32 = hidden_states.float()
     residual = x_f32
@@ -745,7 +801,7 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
 
 
 class Inkling2LoopQueryProjection(nn.Module):
-  """Query projection + learned scale/L2Clip (+ optional log scaling)."""
+  """Query norm/L2Clip (+ optional log scaling); linear may be fused upstream."""
 
   def __init__(
       self,
@@ -753,12 +809,15 @@ class Inkling2LoopQueryProjection(nn.Module):
       num_heads: int,
       head_dim: int,
       log_scaling: bool,
+      include_linear: bool = True,
   ):
     super().__init__()
     self.num_heads = num_heads
     self.head_dim = head_dim
-    self.linear = nn.Linear(
-        config.hidden_size, num_heads * head_dim, bias=False
+    self.linear: nn.Linear | None = (
+        nn.Linear(config.hidden_size, num_heads * head_dim, bias=False)
+        if include_linear
+        else None
     )
     if log_scaling:
       self.norm: nn.Module = Inkling2LoopLogScaledL2Clip(
@@ -770,12 +829,16 @@ class Inkling2LoopQueryProjection(nn.Module):
       )
 
   def forward(
-      self, hidden_states: torch.Tensor, position_ids: torch.Tensor
+      self,
+      hidden_states: torch.Tensor,
+      position_ids: torch.Tensor,
+      q_raw: torch.Tensor | None = None,
   ) -> torch.Tensor:
     b, t, _ = hidden_states.shape
-    states = self.linear(hidden_states).view(
-        b, t, self.num_heads, self.head_dim
-    )
+    if q_raw is None:
+      assert self.linear is not None
+      q_raw = self.linear(hidden_states)
+    states = q_raw.view(b, t, self.num_heads, self.head_dim)
     return self.norm(states, position_ids).transpose(1, 2)  # [B, H, T, D]
 
 
@@ -795,21 +858,27 @@ class Inkling2LoopKeyValueProjection(nn.Module):
     super().__init__()
     self.num_heads = num_heads
     self.head_dim = head_dim
-    self.linear = nn.Linear(
-        config.hidden_size, num_heads * head_dim, bias=False
-    )
+    self.kv_dim = num_heads * head_dim
+    self.dynamic = dynamic
+    self.dyn_w_dim = num_heads * config.conv_kernel_size if dynamic else 0
     if dynamic:
+      # Fuse `k/v linear` and `sconv.weight_proj` into one FC on full layers.
+      self.fused_linear = nn.Linear(
+          config.hidden_size, self.kv_dim + self.dyn_w_dim, bias=False
+      )
       self.sconv: nn.Module = Inkling2LoopDynamicShortConvolution(
-          num_heads * head_dim,
+          self.kv_dim,
           config.hidden_size,
           num_heads,
           config.conv_kernel_size,
           layer_idx,
           conv_idx=conv_idx,
+          include_weight_proj=False,
       )
     else:
+      self.linear = nn.Linear(config.hidden_size, self.kv_dim, bias=False)
       self.sconv = Inkling2LoopShortConvolution(
-          num_heads * head_dim,
+          self.kv_dim,
           config.conv_kernel_size,
           layer_idx,
           conv_idx=conv_idx,
@@ -817,7 +886,7 @@ class Inkling2LoopKeyValueProjection(nn.Module):
     self.norm: nn.Module = (
         Inkling2LoopL2Clip(config.qk_l2_clip_threshold)
         if is_key
-        else Inkling2LoopUnweightedRMSNorm(eps=config.rms_norm_eps)
+        else Inkling2LoopUnweightedRMSNorm(head_dim, eps=config.rms_norm_eps)
     )
 
   def forward(
@@ -829,37 +898,61 @@ class Inkling2LoopKeyValueProjection(nn.Module):
       cache_offset: int = 0,
   ) -> torch.Tensor:
     b, t, _ = hidden_states.shape
-    states = self.linear(hidden_states)
-    states = self.sconv(
-        states,
-        hidden_states,
-        cache=cache,
-        valid_mask=valid_mask,
-        num_valid_tokens=num_valid_tokens,
-        cache_offset=cache_offset,
-    )
+    if self.dynamic:
+      fused = self.fused_linear(hidden_states)
+      states, dyn_w_raw = fused.split([self.kv_dim, self.dyn_w_dim], dim=-1)
+      states = self.sconv(
+          states,
+          cache=cache,
+          valid_mask=valid_mask,
+          num_valid_tokens=num_valid_tokens,
+          cache_offset=cache_offset,
+          dyn_w_raw=dyn_w_raw,
+      )
+    else:
+      states = self.linear(hidden_states)
+      states = self.sconv(
+          states,
+          hidden_states,
+          cache=cache,
+          valid_mask=valid_mask,
+          num_valid_tokens=num_valid_tokens,
+          cache_offset=cache_offset,
+      )
     states = states.view(b, t, self.num_heads, self.head_dim)
     return self.norm(states).transpose(1, 2)  # [B, H_kv, T, D]
 
 
 class Inkling2LoopGatedOutputProjection(nn.Module):
-  """Sigmoid-gated output projection."""
+  """Sigmoid-gated output projection (gate linear may be fused upstream)."""
 
   def __init__(
-      self, config: Inkling2LoopTextConfig, num_heads: int, head_dim: int
+      self,
+      config: Inkling2LoopTextConfig,
+      num_heads: int,
+      head_dim: int,
+      include_gate_proj: bool = True,
   ):
     super().__init__()
-    self.gate_proj = nn.Linear(
-        config.hidden_size, num_heads * head_dim, bias=False
+    self.gate_proj: nn.Linear | None = (
+        nn.Linear(config.hidden_size, num_heads * head_dim, bias=False)
+        if include_gate_proj
+        else None
     )
     self.linear = nn.Linear(
         num_heads * head_dim, config.hidden_size, bias=False
     )
 
   def forward(
-      self, attn_output: torch.Tensor, hidden_states: torch.Tensor
+      self,
+      attn_output: torch.Tensor,
+      hidden_states: torch.Tensor,
+      gate_raw: torch.Tensor | None = None,
   ) -> torch.Tensor:
-    gate = torch.sigmoid(self.gate_proj(hidden_states).float())
+    if gate_raw is None:
+      assert self.gate_proj is not None
+      gate_raw = self.gate_proj(hidden_states)
+    gate = torch.sigmoid(gate_raw.float())
     gated = (attn_output.float() * gate).to(self.linear.weight.dtype)
     return self.linear(gated)
 
@@ -898,18 +991,34 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
     attn_weights = torch.matmul(q_scaled, key_cache)
 
   kv_len = attn_weights.shape[-1]
-  attn_weights = attn_weights.reshape(b, num_heads, q_len, kv_len)
-  attn_weights = attn_weights + position_bias.to(attn_weights.dtype)
-  if attention_mask is not None:
-    attn_weights = attn_weights + attention_mask.to(attn_weights.dtype)
+  if q_len == 1:
+    # Stay in grouped `[B, K, G, S]` layout throughout decode attention to
+    # eliminate 4 reshapes per layer (192 GPU dispatches/token).
+    attn_weights = attn_weights + position_bias.reshape(
+        b, num_kv_heads, num_key_value_groups, kv_len
+    ).to(attn_weights.dtype)
+    if attention_mask is not None:
+      attn_weights = attn_weights + attention_mask.to(attn_weights.dtype)
+    sinks_grouped = sinks.reshape(b, num_kv_heads, num_key_value_groups, 1)
+    combined_logits = torch.cat(
+        [attn_weights.float(), sinks_grouped.float()], dim=-1
+    )
+    probs_grouped = F.softmax(combined_logits, dim=-1)[..., :-1].to(
+        value_cache.dtype
+    )
+  else:
+    attn_weights = attn_weights.reshape(b, num_heads, q_len, kv_len)
+    attn_weights = attn_weights + position_bias.to(attn_weights.dtype)
+    if attention_mask is not None:
+      attn_weights = attn_weights + attention_mask.to(attn_weights.dtype)
 
-  # Append per-token sink logit, compute fp32 softmax, drop sink column.
-  combined_logits = torch.cat([attn_weights.float(), sinks.float()], dim=-1)
-  probs = F.softmax(combined_logits, dim=-1)[..., :-1].to(value_cache.dtype)
+    # Append per-token sink logit, compute fp32 softmax, drop sink column.
+    combined_logits = torch.cat([attn_weights.float(), sinks.float()], dim=-1)
+    probs = F.softmax(combined_logits, dim=-1)[..., :-1].to(value_cache.dtype)
+    probs_grouped = probs.reshape(
+        b, num_kv_heads, num_key_value_groups * q_len, kv_len
+    )
 
-  probs_grouped = probs.reshape(
-      b, num_kv_heads, num_key_value_groups * q_len, kv_len
-  )
   if v_ts_idx == 3:
     # value_cache: [B, K, D, S] -> bmm_4d contracts last dim S -> [B, K, G*T, D]
     attn_output = bmm_lib.bmm_4d(probs_grouped, value_cache)
@@ -917,6 +1026,10 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
     # value_cache: [B, K, S, D].
     attn_output = torch.matmul(probs_grouped, value_cache)
 
+  if q_len == 1:
+    return attn_output.reshape(b, 1, num_heads * head_dim).to(
+        query_states.dtype
+    )
   attn_output = attn_output.reshape(b, num_heads, q_len, head_dim)
   return (
       attn_output.transpose(1, 2)
@@ -954,8 +1067,21 @@ class Inkling2LoopAttention(nn.Module):
     self.scaling = self.head_dim**-0.5
 
     is_full = not self.is_sliding
+    self.q_dim = self.num_heads * self.head_dim
+    self.rel_dim = self.num_heads * config.d_rel
+    # Fuse `[q_proj, o_gate, rel_linear, sink_proj]` into a single linear op
+    # (all 4 consume `q_in`, saving 3 FC dispatches per logical layer).
+    self.q_o_rel_sink_proj = nn.Linear(
+        config.hidden_size,
+        self.q_dim + self.q_dim + self.rel_dim + self.num_heads,
+        bias=False,
+    )
     self.q_proj = Inkling2LoopQueryProjection(
-        config, self.num_heads, self.head_dim, log_scaling=is_full
+        config,
+        self.num_heads,
+        self.head_dim,
+        log_scaling=is_full,
+        include_linear=False,
     )
     self.k_proj = Inkling2LoopKeyValueProjection(
         config,
@@ -976,11 +1102,14 @@ class Inkling2LoopAttention(nn.Module):
         dynamic=is_full,
     )
     self.o_proj = Inkling2LoopGatedOutputProjection(
-        config, self.num_heads, self.head_dim
+        config, self.num_heads, self.head_dim, include_gate_proj=False
     )
-    self.sink_proj = nn.Linear(config.hidden_size, self.num_heads, bias=False)
     self.relative_position_bias = Inkling2LoopRelativePositionBias(
-        config, self.num_heads, self.rel_extent, log_scaling=is_full
+        config,
+        self.num_heads,
+        self.rel_extent,
+        log_scaling=is_full,
+        include_linear=False,
     )
 
   def forward(
@@ -997,13 +1126,18 @@ class Inkling2LoopAttention(nn.Module):
       cache_offset: int = 0,
       k_ts_idx: int = 2,
       v_ts_idx: int = 3,
+      precomputed_rel: tuple[torch.Tensor, torch.Tensor] | None = None,
       **kwargs: Any,
   ) -> torch.Tensor:
     cache_layer_idx = self.layer_idx + cache_offset
     k_in = hidden_states if key_hidden_states is None else key_hidden_states
     v_in = hidden_states if value_hidden_states is None else value_hidden_states
 
-    query_states = self.q_proj(hidden_states, position_ids)
+    q_fused = self.q_o_rel_sink_proj(hidden_states)
+    q_raw, o_gate_raw, rel_raw, sink_raw = q_fused.split(
+        [self.q_dim, self.q_dim, self.rel_dim, self.num_heads], dim=-1
+    )
+    query_states = self.q_proj(hidden_states, position_ids, q_raw=q_raw)
     key_states = self.k_proj(
         k_in,
         cache=cache,
@@ -1030,9 +1164,17 @@ class Inkling2LoopAttention(nn.Module):
       )
 
     position_bias = self.relative_position_bias(
-        hidden_states, relative_distance, position_ids
+        hidden_states,
+        relative_distance,
+        position_ids,
+        rel_raw=rel_raw,
+        precomputed_rel=precomputed_rel,
     )
-    sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
+    sinks = (
+        sink_raw
+        if hidden_states.shape[1] == 1
+        else sink_raw.transpose(1, 2).unsqueeze(-1)
+    )
     attn_output = _inkling2_gqa_attention_with_bias_and_sinks(
         query_states=query_states,
         key_cache=key_cache,
@@ -1045,7 +1187,7 @@ class Inkling2LoopAttention(nn.Module):
         k_ts_idx=k_ts_idx,
         v_ts_idx=v_ts_idx,
     )
-    return self.o_proj(attn_output, hidden_states)
+    return self.o_proj(attn_output, hidden_states, gate_raw=o_gate_raw)
 
 
 class Inkling2LoopTopKRouter(nn.Module):
@@ -1081,7 +1223,9 @@ class Inkling2LoopTopKRouter(nn.Module):
         bias_f32, indices.reshape(-1), 0
     ).reshape(topk_biased_scores.shape)
     weights = topk_biased_scores - bias_selected
-    weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+    # Clamp denominator above float16 min normal (~6.1e-5) to prevent GPU FTZ
+    # underflow while leaving real-token normalization unbiased.
+    weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-4)
     return weights * self.routed_scaling_factor, indices
 
 
@@ -1209,7 +1353,8 @@ class Inkling2LoopStaticDecoderLayer(nn.Module):
   def forward(
       self,
       hidden_states: torch.Tensor,
-      block_states_list: list[torch.Tensor],
+      normed_blocks_stack: torch.Tensor | None,
+      normed_h_if_boundary: torch.Tensor | None = None,
       messages: (
           tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
       ) = None,
@@ -1222,6 +1367,7 @@ class Inkling2LoopStaticDecoderLayer(nn.Module):
       cache_offset: int = 0,
       k_ts_idx: int = 2,
       v_ts_idx: int = 3,
+      precomputed_rel: tuple[torch.Tensor, torch.Tensor] | None = None,
       **kwargs: Any,
   ) -> torch.Tensor:
     dtype = hidden_states.dtype
@@ -1231,7 +1377,7 @@ class Inkling2LoopStaticDecoderLayer(nn.Module):
       attn_in = (
           hidden_states
           if self.attention_input is None
-          else self.attention_input(block_states_list, hidden_states)[0]
+          else self.attention_input(normed_blocks_stack, hidden_states)[0]
       )
       if messages is None:
         q_in = k_in = v_in = self.input_layernorm(attn_in).to(dtype)
@@ -1251,7 +1397,7 @@ class Inkling2LoopStaticDecoderLayer(nn.Module):
       if self.attention_input is None:
         q_h = k_h = v_h = hidden_states
       else:
-        q_h, k_h, v_h = self.attention_input(block_states_list, hidden_states)
+        q_h, k_h, v_h = self.attention_input(normed_blocks_stack, hidden_states)
       if messages is None:
         mlp_message = None
       else:
@@ -1277,6 +1423,7 @@ class Inkling2LoopStaticDecoderLayer(nn.Module):
         cache_offset=cache_offset,
         k_ts_idx=k_ts_idx,
         v_ts_idx=v_ts_idx,
+        precomputed_rel=precomputed_rel,
         **kwargs,
     )
     attn_out = self.post_attention_convolution(
@@ -1289,12 +1436,18 @@ class Inkling2LoopStaticDecoderLayer(nn.Module):
 
     residual = h_mid = attn_out.float()
     if self.is_block_boundary:
-      local_blocks = block_states_list + [block_residual]
+      assert normed_h_if_boundary is not None
+      if normed_blocks_stack is None:
+        local_normed_stack = normed_h_if_boundary.unsqueeze(2)
+      else:
+        local_normed_stack = torch.cat(
+            [normed_blocks_stack, normed_h_if_boundary.unsqueeze(2)], dim=2
+        )
     else:
-      local_blocks = block_states_list
+      local_normed_stack = normed_blocks_stack
       residual = h_mid = block_residual.float() + h_mid
 
-    mlp_in = self.mlp_input(local_blocks, h_mid)[0]
+    mlp_in = self.mlp_input(local_normed_stack, h_mid)[0]
     if mlp_message is not None:
       mlp_in = self.mlp_message_gate(mlp_in, mlp_message)
     mlp_out = self.mlp(self.post_attention_layernorm(mlp_in).to(dtype))
@@ -1343,6 +1496,9 @@ class Inkling2LoopStaticTextModel(nn.Module):
     ])
     self.message_input = Inkling2LoopMessageAttentionResidual(config)
     self.final_input = Inkling2LoopBlockAttentionResidual(config, num_queries=1)
+    self.block_norm = Inkling2LoopUnweightedRMSNorm(
+        config.hidden_size, eps=1e-6
+    )
     self.norm = Inkling2LoopRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
   def _build_masks_and_rel_dist(
@@ -1352,7 +1508,11 @@ class Inkling2LoopStaticTextModel(nn.Module):
       attention_mask: torch.Tensor | dict[str, torch.Tensor] | None,
       cache: Any,
       dtype: torch.dtype,
-  ) -> tuple[dict[str, torch.Tensor | None], torch.Tensor]:
+  ) -> tuple[
+      dict[str, torch.Tensor | None],
+      torch.Tensor,
+      dict[int, tuple[torch.Tensor, torch.Tensor]],
+  ]:
     device = position_ids.device
     if cache is not None and getattr(cache, "layers", None):
       layer0 = cache.layers[0]
@@ -1394,12 +1554,37 @@ class Inkling2LoopStaticTextModel(nn.Module):
         torch.full((1,), -1e4, dtype=base_sliding.dtype, device=device),
         base_sliding,
     )
+
+    # Precompute 1D gather indices and valid masks once per unique rel_extent
+    # instead of repeating across all 48 logical attention layers.
+    rel_precomputed: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    row_offsets_base = (
+        torch.arange(seq_len, device=device, dtype=torch.int32).unsqueeze(1)
+        if seq_len > 1
+        else None
+    )
+    for ext in {
+        int(self.config.sliding_window_size),
+        int(self.config.rel_extent),
+    }:
+      clamped = rel_dist.clamp(0, ext - 1).to(torch.int32)
+      if seq_len == 1:
+        flat_idx = clamped.reshape(-1)
+      else:
+        assert row_offsets_base is not None
+        flat_idx = (row_offsets_base * ext + clamped).reshape(-1)
+      valid_mask_rel = ((rel_dist >= 0) & (rel_dist < ext)).view(
+          1, 1, seq_len, cache_len
+      )
+      rel_precomputed[ext] = (flat_idx, valid_mask_rel)
+
     return (
         {
             "full_attention": full_mask,
             "sliding_attention": sliding_mask_enforced,
         },
         rel_dist,
+        rel_precomputed,
     )
 
   def forward(
@@ -1432,7 +1617,7 @@ class Inkling2LoopStaticTextModel(nn.Module):
     if valid_mask is not None and seq_len > 1:
       num_valid_tokens = valid_mask[0].to(torch.int32).sum().reshape(1)
 
-    mask_map, rel_dist = self._build_masks_and_rel_dist(
+    mask_map, rel_dist, rel_precomputed = self._build_masks_and_rel_dist(
         seq_len=seq_len,
         position_ids=position_ids,
         attention_mask=attention_mask,
@@ -1445,21 +1630,27 @@ class Inkling2LoopStaticTextModel(nn.Module):
     num_loop_layers = loop_end - loop_start
 
     hidden_states = inputs_embeds
-    block_states_list: list[torch.Tensor] = []
+    normed_blocks: list[torch.Tensor] = []
+    normed_stack: torch.Tensor | None = None
 
     def _run_layer(
         layer: nn.Module,
         h: torch.Tensor,
         blocks: list[torch.Tensor],
+        blocks_stack: torch.Tensor | None,
         msgs: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
         ) = None,
         c_offset: int = 0,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    ) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor | None]:
       typed_layer = cast(Inkling2LoopStaticDecoderLayer, layer)
+      normed_h: torch.Tensor | None = (
+          self.block_norm(h.float()) if typed_layer.is_block_boundary else None
+      )
       new_h = typed_layer(
           h,
-          blocks,
+          blocks_stack,
+          normed_h_if_boundary=normed_h,
           messages=msgs,
           attention_mask=mask_map[typed_layer.attention_type],
           relative_distance=rel_dist,
@@ -1470,64 +1661,83 @@ class Inkling2LoopStaticTextModel(nn.Module):
           cache_offset=c_offset,
           k_ts_idx=k_ts_idx,
           v_ts_idx=v_ts_idx,
+          precomputed_rel=rel_precomputed[typed_layer.self_attn.rel_extent],
           **kwargs,
       )
-      next_blocks = blocks + [h] if typed_layer.is_block_boundary else blocks
-      return new_h, next_blocks
+      if typed_layer.is_block_boundary:
+        assert normed_h is not None
+        next_blocks = blocks + [normed_h]
+        next_stack = (
+            normed_h.unsqueeze(2)
+            if blocks_stack is None
+            else torch.cat([blocks_stack, normed_h.unsqueeze(2)], dim=2)
+        )
+        return new_h, next_blocks, next_stack
+      return new_h, blocks, blocks_stack
 
     # Prelude: layers [0, loop_start)
     for layer in self.layers[:loop_start]:
-      hidden_states, block_states_list = _run_layer(
-          layer, hidden_states, block_states_list
+      hidden_states, normed_blocks, normed_stack = _run_layer(
+          layer, hidden_states, normed_blocks, normed_stack
       )
 
     pre_loop_hidden_states = hidden_states
-    pre_loop_blocks = list(block_states_list)
-    num_pre_loop_blocks = len(pre_loop_blocks)
+    pre_loop_normed_blocks = list(normed_blocks)
+    pre_loop_normed_stack = normed_stack
+    num_pre_loop_blocks = len(pre_loop_normed_blocks)
 
     # Pass 1 over core loop layers [loop_start, loop_end)
     for layer in self.layers[loop_start:loop_end]:
-      hidden_states, block_states_list = _run_layer(
-          layer, hidden_states, block_states_list
+      hidden_states, normed_blocks, normed_stack = _run_layer(
+          layer, hidden_states, normed_blocks, normed_stack
       )
 
     # Passes 2..loop_num_passes over core loop layers with cross-pass messages
     for loop_idx in range(1, self.config.loop_num_passes):
       # Skip pre-loop blocks + the entry block appended at loop_start.
-      previous_blocks = block_states_list[num_pre_loop_blocks + 1 :]
-      previous_hidden_states = hidden_states
+      prev_normed_blocks = normed_blocks[num_pre_loop_blocks + 1 :]
+      prev_normed_stack = (
+          torch.stack(prev_normed_blocks, dim=2) if prev_normed_blocks else None
+      )
+      # Compute all loop layers' cross-pass messages once per pass.
+      pass_messages = self.message_input(prev_normed_stack, hidden_states)
       hidden_states = pre_loop_hidden_states
-      block_states_list = list(pre_loop_blocks)
+      normed_blocks = list(pre_loop_normed_blocks)
+      normed_stack = pre_loop_normed_stack
       cache_offset = (
           self.config.num_hidden_layers
           + (loop_idx - 1) * num_loop_layers
           - loop_start
       )
       for loop_layer_idx, layer in enumerate(self.layers[loop_start:loop_end]):
-        messages = self.message_input(
-            previous_blocks, previous_hidden_states, loop_layer_idx
-        )
-        hidden_states, block_states_list = _run_layer(
+        hidden_states, normed_blocks, normed_stack = _run_layer(
             layer,
             hidden_states,
-            block_states_list,
-            msgs=messages,
+            normed_blocks,
+            normed_stack,
+            msgs=pass_messages[loop_layer_idx],
             c_offset=cache_offset,
         )
 
     # Coda: layers [loop_end, num_hidden_layers)
     for layer in self.layers[loop_end:]:
-      hidden_states, block_states_list = _run_layer(
-          layer, hidden_states, block_states_list
+      hidden_states, normed_blocks, normed_stack = _run_layer(
+          layer, hidden_states, normed_blocks, normed_stack
       )
 
-    hidden_states = self.final_input(block_states_list, hidden_states)[0]
+    hidden_states = self.final_input(normed_stack, hidden_states)[0]
     hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
     return hidden_states, past_key_values
 
 
+def aligned_lm_head_vocab_size(config: Inkling2LoopTextConfig) -> int:
+  """Rounds `unpadded_vocab_size` up to a multiple of 4 for ML Drift TopK."""
+  unpadded = int(config.unpadded_vocab_size)
+  return ((unpadded + 3) // 4) * 4
+
+
 class Inkling2LoopStaticForCausalLM(nn.Module):
-  """Static `ForCausalLM` wrapper with unpadded `lm_head` and logit softcap."""
+  """Static `ForCausalLM` wrapper with 4-aligned `lm_head` and logit softcap."""
 
   _can_compile_fullgraph = True
 
@@ -1536,9 +1746,19 @@ class Inkling2LoopStaticForCausalLM(nn.Module):
     text_config = unwrap_config(config)
     self.config = text_config
     self.model = Inkling2LoopStaticTextModel(text_config)
-    self.lm_head = nn.Linear(
-        text_config.hidden_size, text_config.unpadded_vocab_size, bias=False
+    lm_head_vocab = aligned_lm_head_vocab_size(text_config)
+    self.lm_head_padded_tokens = lm_head_vocab - int(
+        text_config.unpadded_vocab_size
     )
+    self.lm_head = nn.Linear(
+        text_config.hidden_size,
+        lm_head_vocab,
+        bias=self.lm_head_padded_tokens > 0,
+    )
+    if self.lm_head.bias is not None:
+      with torch.no_grad():
+        self.lm_head.bias.zero_()
+        self.lm_head.bias[text_config.unpadded_vocab_size :] = -1e4
     self.logit_softcap = Inkling2LoopSoftcap(
         text_config.final_logit_softcapping
     )
