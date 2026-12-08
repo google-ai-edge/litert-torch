@@ -131,12 +131,24 @@ def _expand_weight(
       .to(torch.float32)
   )
   if scale is not None:
+    expert_out = out_channels * num_experts
+    blocks = scale.numel() // expert_out
+    if (
+        scale.numel() % expert_out != 0
+        or blocks < 1
+        or in_channels % blocks != 0
+    ):
+      raise ValueError(
+          f"Incompatible MoE scale shape {tuple(scale.shape)} for weight"
+          f" ({out_channels}, {num_experts}, 1, {in_channels})"
+      )
     scale = (
-        scale.reshape(out_channels, num_experts, 1, 1)[:, :, 0, 0]
-        .permute(1, 0)
-        .reshape(num_experts, out_channels, 1)
+        scale.reshape(out_channels, num_experts, 1, blocks)[:, :, 0, :]
+        .permute(1, 0, 2)
         .to(torch.float32)
     )
+    if blocks > 1:
+      scale = scale.repeat_interleave(in_channels // blocks, dim=-1)
     weight = weight * scale
   return weight
 
@@ -271,6 +283,58 @@ def _tfl_custom_moe(
       },
   )
   return op.results[0]
+
+
+def _wrap_i4_quant_identity(lctx, weight: ir.Value) -> ir.Value:
+  """Wraps an INT4 MoE weight in `quant.quantize(quant.dequantize)` (`i4`, `zp=0`).
+
+  This serves two purposes without requiring any MoE-specific logic in
+  `converter_v2.py`:
+  1. The 1-operand `quant.dequantize` with `dtype="i4"` triggers Converter V2's
+     standard sub-byte parameter retyping (`i8 -> i4`) for zero-copy streaming.
+  2. `LowerQuantAnnotations` + constant folding fold the identity Q(DQ) pair
+     into a `tfl.pseudo_qconst` carrying `!quant.uniform<i4:f32, 1.0>`
+     (`zero_point = 0`, 0 extra runtime ops), which ML Drift Metal requires.
+  """
+  ctx = lctx.ir_context
+  w_shaped = ir.ShapedType(weight.type)
+  f32_type = ir.RankedTensorType.get(w_shaped.shape, ir.F32Type.get(ctx))
+  i8_type = ir.RankedTensorType.get(
+      w_shaped.shape, ir.IntegerType.get_signless(8, ctx)
+  )
+  scale_attr = ir.DenseElementsAttr.get_splat(
+      ir.RankedTensorType.get([1], ir.F32Type.get(ctx)),
+      ir.FloatAttr.get(ir.F32Type.get(ctx), 1.0),
+  )
+  zp_attr = ir.DenseElementsAttr.get_splat(
+      ir.RankedTensorType.get([1], ir.IntegerType.get_signless(64, ctx)),
+      ir.IntegerAttr.get(ir.IntegerType.get_signless(64, ctx), 0),
+  )
+  common_attrs = {
+      "dtype": ir.StringAttr.get("i4", ctx),
+      "scale": scale_attr,
+      "zero_point": zp_attr,
+      "narrow_range": ir.BoolAttr.get(False, ctx),
+  }
+  dq = ir.Operation.create(
+      "stablehlo.custom_call",
+      results=[f32_type],
+      operands=[weight],
+      attributes={
+          "call_target_name": ir.StringAttr.get("quant.dequantize", ctx),
+          **common_attrs,
+      },
+  )
+  q = ir.Operation.create(
+      "stablehlo.custom_call",
+      results=[i8_type],
+      operands=[dq.results[0]],
+      attributes={
+          "call_target_name": ir.StringAttr.get("quant.quantize", ctx),
+          **common_attrs,
+      },
+  )
+  return q.results[0]
 
 
 @torch.library.custom_op("litert_torch::moe_fp32", mutates_args=())
@@ -511,6 +575,134 @@ def _moe_int8_lower(
   )
 
 
+@torch.library.custom_op("litert_torch::moe_int4", mutates_args=())
+def _moe_int4(
+    src: torch.Tensor,
+    top_weights: torch.Tensor,
+    top_indices: torch.Tensor,
+    ff_gate_weight: torch.Tensor,
+    ff_gate_scale: torch.Tensor,
+    ff1_weight: torch.Tensor,
+    ff1_scale: torch.Tensor,
+    linear_weight: torch.Tensor,
+    linear_scale: torch.Tensor,
+    per_expert_scale: torch.Tensor,
+    num_experts: int,
+    num_active_experts: int,
+    model_dim: int,
+    hidden_dim: int,
+    activation: str = "gelu_tanh",
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+) -> torch.Tensor:
+  return _moe_experts_reference(
+      src,
+      top_weights,
+      top_indices,
+      ff_gate_weight,
+      ff1_weight,
+      linear_weight,
+      per_expert_scale,
+      num_experts,
+      num_active_experts,
+      model_dim,
+      hidden_dim,
+      ff_gate_scale=ff_gate_scale,
+      ff1_scale=ff1_scale,
+      linear_scale=linear_scale,
+      activation=activation,
+      gate_softcap=gate_softcap,
+      up_softcap=up_softcap,
+  )
+
+
+@_moe_int4.register_fake
+def _(
+    src,
+    top_weights,
+    top_indices,
+    ff_gate_weight,
+    ff_gate_scale,
+    ff1_weight,
+    ff1_scale,
+    linear_weight,
+    linear_scale,
+    per_expert_scale,
+    num_experts,
+    num_active_experts,
+    model_dim,
+    hidden_dim,
+    activation="gelu_tanh",
+    gate_softcap=0.0,
+    up_softcap=0.0,
+):
+  del (
+      top_weights,
+      top_indices,
+      ff_gate_weight,
+      ff_gate_scale,
+      ff1_weight,
+      ff1_scale,
+      linear_weight,
+      linear_scale,
+      per_expert_scale,
+      num_experts,
+      num_active_experts,
+      model_dim,
+      hidden_dim,
+      activation,
+      gate_softcap,
+      up_softcap,
+  )
+  return torch.empty_like(src)
+
+
+@lowerings.lower(torch.ops.litert_torch.moe_int4)
+def _moe_int4_lower(
+    lctx,
+    src: ir.Value,
+    top_weights: ir.Value,
+    top_indices: ir.Value,
+    ff_gate_weight: ir.Value,
+    ff_gate_scale: ir.Value,
+    ff1_weight: ir.Value,
+    ff1_scale: ir.Value,
+    linear_weight: ir.Value,
+    linear_scale: ir.Value,
+    per_expert_scale: ir.Value,
+    num_experts: int,
+    num_active_experts: int,
+    model_dim: int,
+    hidden_dim: int,
+    activation: str = "gelu_tanh",
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+):
+  return _tfl_custom_moe(
+      lctx,
+      [
+          src,
+          top_weights,
+          top_indices,
+          _wrap_i4_quant_identity(lctx, ff_gate_weight),
+          ff_gate_scale,
+          _wrap_i4_quant_identity(lctx, ff1_weight),
+          ff1_scale,
+          _wrap_i4_quant_identity(lctx, linear_weight),
+          linear_scale,
+          per_expert_scale,
+      ],
+      num_experts=num_experts,
+      num_active_experts=num_active_experts,
+      model_dim=model_dim,
+      hidden_dim=hidden_dim,
+      weight_type="int4",
+      activation=activation,
+      gate_softcap=gate_softcap,
+      up_softcap=up_softcap,
+  )
+
+
 def moe_experts(
     src: torch.Tensor,
     top_weights: torch.Tensor,
@@ -554,6 +746,28 @@ def moe_experts(
     if ff_gate_scale is None or ff1_scale is None or linear_scale is None:
       raise ValueError("int8 MoE experts requires all weight scale tensors.")
     return _moe_int8(
+        src,
+        top_weights,
+        top_indices,
+        ff_gate_weight,
+        ff_gate_scale,
+        ff1_weight,
+        ff1_scale,
+        linear_weight,
+        linear_scale,
+        per_expert_scale,
+        num_experts,
+        num_active_experts,
+        model_dim,
+        hidden_dim,
+        activation=activation,
+        gate_softcap=gate_softcap,
+        up_softcap=up_softcap,
+    )
+  if weight_type == "int4":
+    if ff_gate_scale is None or ff1_scale is None or linear_scale is None:
+      raise ValueError("int4 MoE experts requires all weight scale tensors.")
+    return _moe_int4(
         src,
         top_weights,
         top_indices,

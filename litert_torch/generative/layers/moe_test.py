@@ -299,6 +299,12 @@ class BindPerExpertScaleTest(googletest.TestCase):
     # duplicate it in the state dict and emit it twice at export time.
     self.assertEmpty(dict(block.experts.named_parameters()))
 
+  def test_expand_weight_rejects_non_divisible_scale(self):
+    weight = torch.zeros(4, 2, 1, 8, dtype=torch.int8)
+    bad_scale = torch.ones(12, dtype=torch.float16)  # 12 % (4 * 2) != 0
+    with self.assertRaisesRegex(ValueError, "Incompatible MoE scale shape"):
+      moe._expand_weight(weight, 2, 4, 8, bad_scale)  # pylint: disable=protected-access
+
 
 if __name__ == "__main__":
   googletest.main()

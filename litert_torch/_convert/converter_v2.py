@@ -161,9 +161,7 @@ _SUBBYTE_FOLDABLE_OPS: frozenset[str] = frozenset(
 )
 
 
-def _pack_subbyte_array(
-    arr: np.typing.ArrayLike, bit_width: int
-) -> np.ndarray:
+def _pack_subbyte_array(arr: np.typing.ArrayLike, bit_width: int) -> np.ndarray:
   """Packs one-byte-per-element integers into LSB-first sub-byte layout."""
   flat = np.asarray(arr, dtype=np.uint8).ravel()
   elems_per_byte = 8 // bit_width
@@ -627,9 +625,23 @@ def _prune_unused_parameters(
   fx_infra.graph_utils.remove_unused_non_user_inputs(exported_program)
 
 
+# Maps `stablehlo.custom_call` dequantize target names to their valid operand
+# counts (`len(op.operands)`). In all cases operand 0 is the quantized weight
+# retyped from i8/ui8 to i4/i2:
+#   - `quant.dequantize`: 1 operand `(input,)` (scale/zero_point are attrs).
+#   - `quant.blockwise_dequantize`: 2 operands `(input, scales)` for symmetric
+#     or 3 operands `(input, scales, zero_points)` for asymmetric. Its `dtype`
+#     attribute is only a retype hint for Converter V2; MLIR's lowering reads
+#     the bitwidth from the retyped operand element type.
+_SUBBYTE_DEQUANT_TARGET_ARITIES: dict[str, frozenset[int]] = {
+    "quant.dequantize": frozenset({1}),
+    "quant.blockwise_dequantize": frozenset({2, 3}),
+}
+
+
 def _subbyte_dequant_dtype(op: ir.Operation) -> str | None:
-  """Returns the dtype of a sub-byte `quant.dequantize` custom call, or None."""
-  if op.name != "stablehlo.custom_call" or len(op.operands) != 1:
+  """Returns the sub-byte dtype of a dequantize custom call, or None."""
+  if op.name != "stablehlo.custom_call":
     return None
   attrs = op.attributes
   if "call_target_name" not in attrs or "dtype" not in attrs:
@@ -639,16 +651,17 @@ def _subbyte_dequant_dtype(op: ir.Operation) -> str | None:
       dtype, ir.StringAttr
   ):
     return None
-  if target.value != "quant.dequantize":
+  arities = _SUBBYTE_DEQUANT_TARGET_ARITIES.get(target.value)
+  if arities is None or len(op.operands) not in arities:
     return None
   return dtype.value if dtype.value in _SUBBYTE_QUANT_DTYPES else None
 
 
 def _trace_subbyte_param(arg: ir.Value) -> tuple[str, list[ir.Value]] | None:
-  """Traces a parameter that only feeds sub-byte `quant.dequantize` ops.
+  """Traces a parameter that only feeds sub-byte dequantize ops.
 
-  The parameter may reach the `quant.dequantize` ops through
-  `_SUBBYTE_FOLDABLE_OPS`, which the converter folds into the packed constant.
+  The parameter may reach the dequantize ops through `_SUBBYTE_FOLDABLE_OPS`,
+  which the converter folds into the packed constant.
 
   Args:
     arg: The parameter.
@@ -664,7 +677,10 @@ def _trace_subbyte_param(arg: ir.Value) -> tuple[str, list[ir.Value]] | None:
       return None
     for use in uses:
       op = use.owner
-      if (dtype := _subbyte_dequant_dtype(op)) is not None:
+      if (
+          use.operand_number == 0
+          and (dtype := _subbyte_dequant_dtype(op)) is not None
+      ):
         dtypes.add(dtype)
         continue
       if op.name not in _SUBBYTE_FOLDABLE_OPS or len(op.results) != 1:
@@ -678,11 +694,12 @@ def _retype_subbyte_quant_params(lowered: backend.export.MlirLowered) -> None:
   """Retypes parameters dequantized as int4/int2 from i8/ui8 to i4/i2.
 
   PyTorch has no int2 dtype and cannot trace int4 tensors, so sub-byte weights
-  are i8/ui8 parameters feeding `quant.dequantize` with a sub-byte `dtype`.
-  JAX weights already have sub-byte dtypes (`jnp.int4`, `jnp.int2`). Giving
-  the parameters the same types here lets `ParameterRegistry` bit-pack them
-  into params.bin, as the AI Edge JAX converter does, and the converter stream
-  them without one-byte-per-element buffers.
+  are i8/ui8 parameters feeding `quant.dequantize` or
+  `quant.blockwise_dequantize` with a sub-byte `dtype`. JAX weights already
+  have sub-byte dtypes (`jnp.int4`, `jnp.int2`). Giving the parameters the same
+  types here lets `ParameterRegistry` bit-pack them into params.bin, as the AI
+  Edge JAX converter does, and the converter stream them without
+  one-byte-per-element buffers.
 
   Args:
     lowered: The lowered signature, updated in place.
