@@ -1324,6 +1324,57 @@ class ModelExtensionTest(parameterized.TestCase, googletest.TestCase):
             for output in outputs:
               self.assertTrue(torch.isfinite(output).all())
 
+  def test_prefill_external_embedder_exports_with_dynamic_length_from_one(self):
+    qwen3_cfg = transformers.Qwen3Config(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        max_position_embeddings=64,
+    )
+    export_cfg = ExportableModuleConfig(
+        model='dummy',
+        prefill_lengths=[8],
+        cache_length=16,
+        enable_dynamic_shape=True,
+        externalize_embedder=True,
+        apply_gpu_composites=False,
+    )
+    with (
+        torch.no_grad(),
+        patches.get_patch_context(qwen3_cfg.model_type, export_cfg),
+    ):
+      model = transformers.Qwen3ForCausalLM(qwen3_cfg).eval()
+      with patches.patch_model(model, qwen3_cfg.model_type, export_cfg):
+        model.set_attn_implementation('lrt_transposed_attention')
+        prefill_cls, _ = export_lib.get_prefill_decode_exportable_cls(
+            qwen3_cfg, export_cfg
+        )
+        prefill = prefill_cls(model, export_cfg).eval()
+        inputs, dynamic_shapes = prefill.get_sample_inputs(qwen3_cfg)['prefill']
+        self.assertEqual(dynamic_shapes['embeddings'][1].min, 1)
+        exported = torch.export.export(
+            prefill, args=(), kwargs=inputs, dynamic_shapes=dynamic_shapes
+        ).module()
+
+        for length in (1, 2):
+          with self.subTest(length=length):
+            short_inputs, _ = prefill.get_sample_inputs(qwen3_cfg)['prefill']
+            short_inputs['embeddings'] = short_inputs['embeddings'][
+                :, :length, :
+            ]
+            short_inputs['input_pos'] = torch.arange(
+                length, dtype=short_inputs['input_pos'].dtype
+            )
+            short_inputs['mask'] = short_inputs['mask'][:, :, :length, :]
+            outputs = torch.utils._pytree.tree_leaves(exported(**short_inputs))
+            self.assertNotEmpty(outputs)
+            for output in outputs:
+              self.assertTrue(torch.isfinite(output).all())
+
   def test_prefill_valid_mask_with_tokens(self):
     model = torch.nn.Module()
     model.config = types.SimpleNamespace(pad_token_id=0)
@@ -1350,6 +1401,57 @@ class ModelExtensionTest(parameterized.TestCase, googletest.TestCase):
         torch.testing.assert_close(
             inputs['valid_mask'], torch.tensor(expected, dtype=torch.bool)
         )
+
+  def test_sliding_window_ring_buffer_mask_uses_position_valid_mask(self):
+    model = torch.nn.Module()
+    model.config = types.SimpleNamespace(
+        pad_token_id=0,
+        sliding_window=4,
+        layer_types=['sliding_attention', 'full_attention'],
+        model_type='gemma3_text',
+    )
+    export_cfg = ExportableModuleConfig(
+        model='dummy',
+        sliding_window_ring_buffer_size=32,
+    )
+    prefill = exportable_module.LiteRTExportableModuleForDecoderOnlyLMPrefill(
+        model, export_cfg
+    )
+    positions = torch.tensor([0, 1, 2, 0], dtype=torch.int32)
+    with_pad_tokens = prefill.adapt_inputs(
+        tokens=torch.zeros((1, 4), dtype=torch.int32),
+        embeddings=None,
+        input_pos=positions,
+        kv_cache=mock.Mock(),
+        mask=torch.zeros((1, 1, 4, 36), dtype=torch.float32),
+        use_bool_mask=True,
+    )
+    without_tokens = prefill.adapt_inputs(
+        tokens=None,
+        embeddings=torch.zeros((1, 4, 8), dtype=torch.float32),
+        input_pos=positions,
+        kv_cache=mock.Mock(),
+        mask=torch.zeros((1, 1, 4, 36), dtype=torch.float32),
+        use_bool_mask=True,
+    )
+    torch.testing.assert_close(
+        with_pad_tokens['attention_mask']['sliding_attention'],
+        without_tokens['attention_mask']['sliding_attention'],
+    )
+    # Right block (last 4 columns) marks real rows 0..2 valid and row 3 padded.
+    right_mask = with_pad_tokens['attention_mask']['sliding_attention'][
+        0, 0, :, -4:
+    ]
+    expected_right = torch.tensor(
+        [
+            [True, False, False, False],
+            [True, True, False, False],
+            [True, True, True, False],
+            [False, False, False, False],
+        ],
+        dtype=torch.bool,
+    )
+    torch.testing.assert_close(right_mask, expected_right)
 
   def test_inspector_analyzes_checkpoint_and_runs_dry_run_export(self):
     temp_dir = self.create_tempdir().full_path
