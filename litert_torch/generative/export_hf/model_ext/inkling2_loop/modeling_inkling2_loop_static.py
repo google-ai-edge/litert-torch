@@ -317,11 +317,19 @@ class Inkling2LoopMessageGate(nn.Module):
     )
 
   def forward(
-      self, hidden_states: torch.Tensor, message: torch.Tensor
+      self,
+      hidden_states: torch.Tensor,
+      message: torch.Tensor,
+      normed_hidden_states: torch.Tensor | None = None,
   ) -> torch.Tensor:
     h_f32 = hidden_states.float()
     m_f32 = message.float()
-    gate_in = torch.cat([self.norm(h_f32), self.norm(m_f32)], dim=-1)
+    normed_h = (
+        self.norm(h_f32)
+        if normed_hidden_states is None
+        else normed_hidden_states
+    )
+    gate_in = torch.cat([normed_h, self.norm(m_f32)], dim=-1)
     gate_h = self.down_proj(gate_in.to(self.down_proj.weight.dtype))
     gates = torch.tanh(
         self.gate_proj(gate_h.to(self.gate_proj.weight.dtype)).float()
@@ -362,16 +370,21 @@ class Inkling2LoopBlockAttentionResidual(nn.Module):
     scale = self.hidden_size**-0.5
 
     if self.num_queries == 1:
-      logits = (normed * self.query.float()).sum(dim=-1, keepdim=True) * scale
-      weights = F.softmax(logits, dim=2)
+      # Reduce to [B, T, N_src] so softmax runs on the last axis (1 fused GPU
+      # softmax kernel instead of 6 unfused reduce/exp/div dispatches).
+      logits = (normed * self.query.float()).sum(dim=-1) * scale
+      weights = F.softmax(logits, dim=-1).unsqueeze(-1)
       out = (weights * normed).sum(dim=2)  # [B, T, D]
       return (out,)
 
     # F.linear avoids StableHLO 4D-x-2D batch_matmul rank-folding bug.
-    logits = F.linear(normed, self.query.float()) * scale  # [B, T, N_src, Q]
-    weights = F.softmax(logits, dim=2)  # [B, T, N_src, Q]
+    # Transpose to [B, T, Q, N_src] so softmax fuses along the last axis.
+    logits = (
+        F.linear(normed, self.query.float()).transpose(-2, -1) * scale
+    )  # [B, T, Q, N_src]
+    weights = F.softmax(logits, dim=-1)  # [B, T, Q, N_src]
     # [B, T, Q, N_src] @ [B, T, N_src, D] -> [B, T, Q, D]
-    out = torch.matmul(weights.transpose(-2, -1), normed)
+    out = torch.matmul(weights, normed)
     return tuple(out[:, :, i, :] for i in range(self.num_queries))
 
 
@@ -407,11 +420,12 @@ class Inkling2LoopMessageAttentionResidual(nn.Module):
     normed = torch.cat(
         [prev_normed_blocks_stack, normed_prev.unsqueeze(2)], dim=2
     )  # [B, T, N_src, D]
-    logits = F.linear(normed, self.all_queries.float()) * (
+    # Transpose to [B, T, 4 * L, N_src] so softmax fuses along the last axis.
+    logits = F.linear(normed, self.all_queries.float()).transpose(-2, -1) * (
         self.hidden_size**-0.5
-    )  # [B, T, N_src, 4 * L]
-    weights = F.softmax(logits, dim=2)  # [B, T, N_src, 4 * L]
-    out = torch.matmul(weights.transpose(-2, -1), normed)  # [B, T, 4 * L, D]
+    )  # [B, T, 4 * L, N_src]
+    weights = F.softmax(logits, dim=-1)  # [B, T, 4 * L, N_src]
+    out = torch.matmul(weights, normed)  # [B, T, 4 * L, D]
     msgs: list[
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ] = []
@@ -426,44 +440,96 @@ class Inkling2LoopMessageAttentionResidual(nn.Module):
     return msgs
 
 
+def _l2_clip_decomp(
+    hidden_states: torch.Tensor,
+    threshold: float,
+    scale: torch.Tensor | None = None,
+    tau: torch.Tensor | None = None,
+) -> torch.Tensor:
+  """FP16-safe max-abs rescaled L2 clip decomposition for CPU fallback."""
+  x = hidden_states.float()
+  if scale is not None:
+    x = x * scale.float()
+  max_abs = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-4)
+  x_scaled = x / max_abs
+  norm = max_abs * torch.sqrt(x_scaled.square().sum(dim=-1, keepdim=True))
+  out = x * (threshold / norm.clamp(min=threshold))
+  if tau is not None:
+    out = out * tau.float()
+  return out
+
+
+def _apply_l2_clip_composite(
+    hidden_states: torch.Tensor,
+    threshold: float,
+    scale: torch.Tensor | None = None,
+    tau: torch.Tensor | None = None,
+) -> torch.Tensor:
+  """Emits fused FP32-accumulated `odml.l2_clip` composite for ML Drift GPU."""
+  builder = composite_lib.StableHLOCompositeBuilder(
+      name="odml.l2_clip", attr={"threshold": float(threshold)}
+  )
+  x_f32 = hidden_states.float()
+  if scale is not None and tau is not None:
+    x_f32, scale_f32, tau_f32 = builder.mark_inputs(
+        x_f32, scale.float(), tau.float()
+    )
+    out = _l2_clip_decomp(x_f32, threshold, scale=scale_f32, tau=tau_f32)
+  elif scale is not None:
+    x_f32, scale_f32 = builder.mark_inputs(x_f32, scale.float())
+    out = _l2_clip_decomp(x_f32, threshold, scale=scale_f32)
+  elif tau is not None:
+    x_f32, tau_f32 = builder.mark_inputs(x_f32, tau.float())
+    out = _l2_clip_decomp(x_f32, threshold, tau=tau_f32)
+  else:
+    x_f32 = builder.mark_inputs(x_f32)
+    out = _l2_clip_decomp(x_f32, threshold)
+  return builder.mark_outputs(out)
+
+
 class Inkling2LoopL2Clip(nn.Module):
-  """Clips per-head L2 norm to `threshold` with FP16-safe max-abs scaling."""
+  """Clips per-head L2 norm to `threshold` (fused via `odml.l2_clip` on GPU)."""
 
   def __init__(self, threshold: float):
     super().__init__()
     self.threshold = float(threshold)
 
-  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+  def forward(
+      self,
+      hidden_states: torch.Tensor,
+      apply_gpu_composites: bool = False,
+  ) -> torch.Tensor:
     input_dtype = hidden_states.dtype
-    x = hidden_states.float()
-    max_abs = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-4)
-    x_scaled = x / max_abs
-    norm = max_abs * torch.sqrt(x_scaled.square().sum(dim=-1, keepdim=True))
-    return (x * (self.threshold / norm.clamp(min=self.threshold))).to(
-        input_dtype
-    )
+    if apply_gpu_composites:
+      return _apply_l2_clip_composite(hidden_states, self.threshold).to(
+          input_dtype
+      )
+    return _l2_clip_decomp(hidden_states, self.threshold).to(input_dtype)
 
 
 class Inkling2LoopScaledL2Clip(nn.Module):
-  """Per-head learned scale followed by FP16-safe L2 norm clipping."""
+  """Per-head learned scale followed by L2 norm clipping."""
 
   def __init__(self, num_heads: int, head_dim: int, threshold: float):
     super().__init__()
     self.threshold = float(threshold)
-    self.scale = nn.Parameter(torch.ones(num_heads, head_dim))
+    # 4D `[1, 1, H, D]` matches ML Drift BHWC(1, 1, H, D) without const reshape.
+    self.scale = nn.Parameter(torch.ones(1, 1, num_heads, head_dim))
 
   def forward(
       self,
       hidden_states: torch.Tensor,
       position_ids: torch.Tensor | None = None,
+      log_scale_tau: torch.Tensor | None = None,
+      apply_gpu_composites: bool = False,
   ) -> torch.Tensor:
-    del position_ids
+    del position_ids, log_scale_tau
     input_dtype = hidden_states.dtype
-    x = hidden_states.float() * self.scale.float()
-    max_abs = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-4)
-    x_scaled = x / max_abs
-    norm = max_abs * torch.sqrt(x_scaled.square().sum(dim=-1, keepdim=True))
-    return (x * (self.threshold / norm.clamp(min=self.threshold))).to(
+    if apply_gpu_composites:
+      return _apply_l2_clip_composite(
+          hidden_states, self.threshold, scale=self.scale
+      ).to(input_dtype)
+    return _l2_clip_decomp(hidden_states, self.threshold, scale=self.scale).to(
         input_dtype
     )
 
@@ -476,16 +542,18 @@ class Inkling2LoopLogScale(nn.Module):
     self.log_scaling_alpha = float(config.log_scaling_alpha)
     self.log_scaling_n_floor = float(config.log_scaling_n_floor)
 
-  def forward(
-      self, hidden_states: torch.Tensor, position_ids: torch.Tensor
-  ) -> torch.Tensor:
-    input_dtype = hidden_states.dtype
+  def compute_tau(self, position_ids: torch.Tensor) -> torch.Tensor:
     pos_ratio = ((position_ids.float() + 1.0) / self.log_scaling_n_floor).clamp(
         min=1.0
     )
     tau: torch.Tensor = torch.log(pos_ratio) * self.log_scaling_alpha + 1.0
-    # position_ids is [B, T]; hidden_states is [B, T, H, D].
-    return (hidden_states.float() * tau.unsqueeze(-1).unsqueeze(-1)).to(
+    return tau.unsqueeze(-1).unsqueeze(-1)  # [B, T, 1, 1]
+
+  def forward(
+      self, hidden_states: torch.Tensor, position_ids: torch.Tensor
+  ) -> torch.Tensor:
+    input_dtype = hidden_states.dtype
+    return (hidden_states.float() * self.compute_tau(position_ids)).to(
         input_dtype
     )
 
@@ -501,16 +569,32 @@ class Inkling2LoopLogScaledL2Clip(nn.Module):
       threshold: float,
   ):
     super().__init__()
-    self.scale = nn.Parameter(torch.ones(num_heads, head_dim))
+    # 4D `[1, 1, H, D]` matches ML Drift BHWC(1, 1, H, D) without const reshape.
+    self.scale = nn.Parameter(torch.ones(1, 1, num_heads, head_dim))
+    self.threshold = float(threshold)
     self.l2_clip = Inkling2LoopL2Clip(threshold)
     self.log_scale = Inkling2LoopLogScale(config)
 
   def forward(
-      self, hidden_states: torch.Tensor, position_ids: torch.Tensor
+      self,
+      hidden_states: torch.Tensor,
+      position_ids: torch.Tensor,
+      log_scale_tau: torch.Tensor | None = None,
+      apply_gpu_composites: bool = False,
   ) -> torch.Tensor:
     input_dtype = hidden_states.dtype
-    x = self.l2_clip(hidden_states.float() * self.scale.float()).to(input_dtype)
-    return self.log_scale(x, position_ids)
+    tau = (
+        self.log_scale.compute_tau(position_ids)
+        if log_scale_tau is None
+        else log_scale_tau
+    )
+    if apply_gpu_composites:
+      return _apply_l2_clip_composite(
+          hidden_states, self.threshold, scale=self.scale, tau=tau
+      ).to(input_dtype)
+    return _l2_clip_decomp(
+        hidden_states, self.threshold, scale=self.scale, tau=tau
+    ).to(input_dtype)
 
 
 class Inkling2LoopRelativePositionBias(nn.Module):
@@ -556,6 +640,8 @@ class Inkling2LoopRelativePositionBias(nn.Module):
       position_ids: torch.Tensor,
       rel_raw: torch.Tensor | None = None,
       precomputed_rel: tuple[torch.Tensor, torch.Tensor] | None = None,
+      log_scale_tau: torch.Tensor | None = None,
+      apply_gpu_composites: bool = False,
   ) -> torch.Tensor:
     # hidden_states: [B, T, D]; relative_distance: [T, S] int32.
     batch_size, seq_len, _ = hidden_states.shape
@@ -565,7 +651,12 @@ class Inkling2LoopRelativePositionBias(nn.Module):
       assert self.linear is not None
       rel_raw = self.linear(hidden_states)
     rel_states = rel_raw.view(batch_size, seq_len, self.num_heads, self.d_rel)
-    rel_states = self.norm(rel_states, position_ids)  # [B, T, H, d_rel]
+    rel_states = self.norm(
+        rel_states,
+        position_ids,
+        log_scale_tau=log_scale_tau,
+        apply_gpu_composites=apply_gpu_composites,
+    )  # [B, T, H, d_rel]
 
     # [B, T, H, d_rel] @ [d_rel, rel_extent] -> [B, T, H, rel_extent].
     rel_logits = F.linear(rel_states.to(self.proj_t.dtype), self.proj_t).float()
@@ -916,13 +1007,21 @@ class Inkling2LoopQueryProjection(nn.Module):
       hidden_states: torch.Tensor,
       position_ids: torch.Tensor,
       q_raw: torch.Tensor | None = None,
+      log_scale_tau: torch.Tensor | None = None,
+      apply_gpu_composites: bool = False,
   ) -> torch.Tensor:
     b, t, _ = hidden_states.shape
     if q_raw is None:
       assert self.linear is not None
       q_raw = self.linear(hidden_states)
     states = q_raw.view(b, t, self.num_heads, self.head_dim)
-    return self.norm(states, position_ids).transpose(1, 2)  # [B, H, T, D]
+    normed = self.norm(
+        states,
+        position_ids,
+        log_scale_tau=log_scale_tau,
+        apply_gpu_composites=apply_gpu_composites,
+    )
+    return normed.transpose(1, 2)  # [B, H, T, D]
 
 
 class Inkling2LoopKeyValueProjection(nn.Module):
@@ -966,6 +1065,7 @@ class Inkling2LoopKeyValueProjection(nn.Module):
           layer_idx,
           conv_idx=conv_idx,
       )
+    self.is_key = is_key
     self.norm: nn.Module = (
         Inkling2LoopL2Clip(config.qk_l2_clip_threshold)
         if is_key
@@ -1006,7 +1106,11 @@ class Inkling2LoopKeyValueProjection(nn.Module):
           apply_gpu_composites=apply_gpu_composites,
       )
     states = states.view(b, t, self.num_heads, self.head_dim)
-    return self.norm(states).transpose(1, 2)  # [B, H_kv, T, D]
+    if self.is_key:
+      normed = self.norm(states, apply_gpu_composites=apply_gpu_composites)
+    else:
+      normed = self.norm(states)
+    return normed.transpose(1, 2)  # [B, H_kv, T, D]
 
 
 class Inkling2LoopGatedOutputProjection(nn.Module):
@@ -1257,7 +1361,14 @@ class Inkling2LoopAttention(nn.Module):
     )
     apply_gpu_composites = bool(kwargs.get("apply_gpu_composites", False))
     param_tensor = kwargs.get("param_tensor", None)
-    query_states = self.q_proj(hidden_states, position_ids, q_raw=q_raw)
+    log_scale_tau = kwargs.get("log_scale_tau", None)
+    query_states = self.q_proj(
+        hidden_states,
+        position_ids,
+        q_raw=q_raw,
+        log_scale_tau=log_scale_tau,
+        apply_gpu_composites=apply_gpu_composites,
+    )
     key_states = self.k_proj(
         k_in,
         cache=cache,
@@ -1291,6 +1402,8 @@ class Inkling2LoopAttention(nn.Module):
         position_ids,
         rel_raw=rel_raw,
         precomputed_rel=precomputed_rel,
+        log_scale_tau=log_scale_tau,
+        apply_gpu_composites=apply_gpu_composites,
     )
     sinks = (
         sink_raw
@@ -1343,9 +1456,9 @@ class Inkling2LoopTopKRouter(nn.Module):
     topk_biased_scores, indices = torch.ops.tfl.topk_v2(
         biased_scores, self.top_k
     )
-    bias_selected = torch.ops.tfl.gather(
-        bias_f32, indices.reshape(-1), 0
-    ).reshape(topk_biased_scores.shape)
+    bias_selected = torch.ops.tfl.gather(bias_f32, indices.reshape(-1), 0)
+    if hidden_states.shape[1] > 1:
+      bias_selected = bias_selected.reshape(topk_biased_scores.shape)
     weights = topk_biased_scores - bias_selected
     # Clamp denominator above float16 min normal (~6.1e-5) to prevent GPU FTZ
     # underflow while leaving real-token normalization unbiased.
@@ -1508,15 +1621,23 @@ class Inkling2LoopStaticDecoderLayer(nn.Module):
         mlp_message = None
       else:
         q_msg, k_msg, v_msg, mlp_message = messages
-        q_in = self.input_layernorm(self.q_message_gate(attn_in, q_msg)).to(
-            dtype
-        )
-        k_in = self.input_layernorm(self.k_message_gate(attn_in, k_msg)).to(
-            dtype
-        )
-        v_in = self.input_layernorm(self.v_message_gate(attn_in, v_msg)).to(
-            dtype
-        )
+        # Share unweighted RMSNorm(attn_in) across Q/K/V message gates.
+        normed_attn_in = self.q_message_gate.norm(attn_in.float())
+        q_in = self.input_layernorm(
+            self.q_message_gate(
+                attn_in, q_msg, normed_hidden_states=normed_attn_in
+            )
+        ).to(dtype)
+        k_in = self.input_layernorm(
+            self.k_message_gate(
+                attn_in, k_msg, normed_hidden_states=normed_attn_in
+            )
+        ).to(dtype)
+        v_in = self.input_layernorm(
+            self.v_message_gate(
+                attn_in, v_msg, normed_hidden_states=normed_attn_in
+            )
+        ).to(dtype)
     else:
       if self.attention_input is None:
         q_h = k_h = v_h = hidden_states
@@ -1744,6 +1865,19 @@ class Inkling2LoopStaticTextModel(nn.Module):
     if valid_mask is not None and seq_len > 1:
       num_valid_tokens = valid_mask[0].to(torch.int32).sum().reshape(1)
 
+    # Precompute full-attention log-scaling tau [B, T, 1, 1] once per forward
+    # pass instead of repeating log/clamp across all 16 full Q + Rel sites.
+    pos_ratio = (
+        (position_ids.float() + 1.0) / float(self.config.log_scaling_n_floor)
+    ).clamp(min=1.0)
+    log_scale_tau = (
+        (torch.log(pos_ratio) * float(self.config.log_scaling_alpha) + 1.0)
+        .unsqueeze(-1)
+        .unsqueeze(-1)
+    )
+    layer_kwargs = dict(kwargs)
+    layer_kwargs["log_scale_tau"] = log_scale_tau
+
     mask_map, rel_dist, rel_precomputed = self._build_masks_and_rel_dist(
         seq_len=seq_len,
         position_ids=position_ids,
@@ -1789,7 +1923,7 @@ class Inkling2LoopStaticTextModel(nn.Module):
           k_ts_idx=k_ts_idx,
           v_ts_idx=v_ts_idx,
           precomputed_rel=rel_precomputed[typed_layer.self_attn.rel_extent],
-          **kwargs,
+          **layer_kwargs,
       )
       if typed_layer.is_block_boundary:
         assert normed_h is not None

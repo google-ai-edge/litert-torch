@@ -1222,6 +1222,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           "odml.cache_update",
           "odml.runtime_bmm",
           "odml.short_conv_step",
+          "odml.l2_clip",
       ):
         self.assertGreater(
             composite_counts.get(expected_comp, 0),

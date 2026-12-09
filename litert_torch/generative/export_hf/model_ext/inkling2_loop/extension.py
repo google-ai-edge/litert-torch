@@ -511,6 +511,14 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
     # 1. Exact key match (already HF-converted state dict).
     direct = try_load(stripped)
     if direct is not None:
+      if (
+          stripped.endswith((
+              ".q_proj.norm.scale",
+              ".relative_position_bias.norm.scale",
+          ))
+          and direct.ndim == 2
+      ):
+        return direct.unsqueeze(0).unsqueeze(0).contiguous()
       return direct
 
     # 2. Top-level non-layer parameters.
@@ -756,8 +764,18 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
 
     raw_suffix = _LAYER_SUFFIX_TO_RAW.get(suffix)
     if raw_suffix is not None:
-      return _try_load_with_prefixes(
+      tensor = _try_load_with_prefixes(
           try_load, f"layers.{layer_idx}.{raw_suffix}"
       )
+      if (
+          tensor is not None
+          and suffix in (
+              "self_attn.q_proj.norm.scale",
+              "self_attn.relative_position_bias.norm.scale",
+          )
+          and tensor.ndim == 2
+      ):
+        return tensor.unsqueeze(0).unsqueeze(0).contiguous()
+      return tensor
 
     return None
