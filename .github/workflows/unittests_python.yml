@@ -35,7 +35,7 @@ jobs:
           echo "os=${os}" >> $GITHUB_OUTPUT
   test:
     needs: prepare-matrix
-    # Keep the default job names unchanged (e.g. "test (3.10, linux-x86-n4-16)")
+    # Keep the default job names unchanged (e.g. "test (3.11, linux-x86-n4-16)")
     # since they are referenced as required checks in copy.bara.sky. Jobs with
     # an extra torch version get a " torch <version>" suffix.
     name: >-
@@ -46,13 +46,13 @@ jobs:
       # Don't let a failure on the extra torch version cancel the default jobs.
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
         os: ${{ fromJson(needs.prepare-matrix.outputs.os) }}
         # "default" uses the torch version pinned in requirements.txt.
         torch: ["default"]
         # Also test the previous torch release on the edge Python versions.
         include:
-          - python-version: "3.10"
+          - python-version: "3.11"
             os: linux-x86-n4-16
             torch: "2.13.0"
             torchvision: "0.28.0"
@@ -61,9 +61,6 @@ jobs:
             torch: "2.13.0"
             torchvision: "0.28.0"
     runs-on: ${{ matrix.os }}
-    # Python 3.10 is deprecated (upstream EOL 2026-10-01) and will be dropped in
-    # the next release; its test results are informational and non-blocking.
-    continue-on-error: ${{ matrix.python-version == '3.10' }}
     container: ${{ matrix.os == 'linux-x86-n4-16' && 'us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest' || null }}
     steps:
       - uses: actions/checkout@v3
