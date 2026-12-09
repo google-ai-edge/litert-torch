@@ -143,6 +143,28 @@ def get_additional_exportables(
   return {}
 
 
+def postprocess_prefill_decode_model(
+    model_path: str,
+    model_config: transformers.PretrainedConfig,
+    export_config: exportable_module.ExportableModuleConfig,
+) -> None:
+  """Lets the model extension rewrite the quantized prefill/decode model.
+
+  Delegates to `ModelExtension.postprocess_prefill_decode_model`. See
+  `model_ext/gemma4/extension.py` for a built-in example.
+
+  Args:
+    model_path: Path of the quantized prefill/decode `.tflite` file.
+    model_config: Loaded `PretrainedConfig` for the checkpoint.
+    export_config: Active `ExportableModuleConfig`.
+  """
+  ext = extension_lib.resolve_model_extension(model_config, export_config)
+  if ext is not None:
+    ext.postprocess_prefill_decode_model(
+        model_path, model_config, export_config
+    )
+
+
 def get_speech_exportables(
     model_config: transformers.PretrainedConfig,
     export_config: exportable_module.ExportableModuleConfig | None = None,

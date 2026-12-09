@@ -33,8 +33,10 @@ Full-featured multimodal extension illustrating:
 
 import dataclasses
 
+from litert_torch.generative.export_hf.core import export_utils
 from litert_torch.generative.export_hf.model_ext import extension as extension_lib
 from litert_torch.generative.export_hf.model_ext.gemma4 import audio_exportable as gemma4_audio_exportable
+from litert_torch.generative.export_hf.model_ext.gemma4 import embedding_tables as gemma4_embedding_tables
 from litert_torch.generative.export_hf.model_ext.gemma4 import exportable_module as gemma4_exportable
 from litert_torch.generative.export_hf.model_ext.gemma4 import metadata_builder as gemma4_metadata_builder
 # Registers gemma4 patches.
@@ -42,6 +44,22 @@ from litert_torch.generative.export_hf.model_ext.gemma4 import patch as _
 from litert_torch.generative.export_hf.model_ext.gemma4 import split_cache_exportable_module as gemma4_split_cache_exportable_module
 from litert_torch.generative.export_hf.model_ext.gemma4 import vision_budgets as gemma4_vision_budgets
 from litert_torch.generative.export_hf.model_ext.gemma4 import vision_exportable as gemma4_vision_exportable
+
+
+# Opt-in text-only form: the decoder signatures take token IDs and run the
+# token and per-layer embedding lookups themselves, so no embedder model is
+# exported and the runtime does not run one between decode steps.
+TOKEN_INPUT_FLAG = 'gemma4_token_input'
+
+
+def use_token_input(export_config) -> bool:
+  """Returns whether `export_config` asks for the token-input form."""
+  if export_config is None:
+    return False
+  return export_utils.parse_bool_flag(
+      export_config.extra_kwargs.get(TOKEN_INPUT_FLAG),
+      flag_name=TOKEN_INPUT_FLAG,
+  )
 
 
 @extension_lib.register_model_extension(override=False)
@@ -52,7 +70,9 @@ class Gemma4Extension(extension_lib.ModelExtension):
       'gemma4',
       'gemma4_text',
   )
-  extra_kwargs_keys = gemma4_vision_budgets.EXTRA_KWARGS_KEYS
+  extra_kwargs_keys = gemma4_vision_budgets.EXTRA_KWARGS_KEYS + (
+      TOKEN_INPUT_FLAG,
+  )
 
   def update_export_config(self, export_config, model_config):
     """See base class."""
@@ -61,10 +81,24 @@ class Gemma4Extension(extension_lib.ModelExtension):
         if hasattr(model_config, 'get_text_config')
         else getattr(model_config, 'text_config', model_config)
     )
-    if (
-        getattr(text_config, 'hidden_size_per_layer_input', 0)
-        and not export_config.externalize_embedder
-    ):
+    if not getattr(text_config, 'hidden_size_per_layer_input', 0):
+      return export_config
+    if use_token_input(export_config):
+      if (
+          export_config.split_cache
+          or export_config.export_vision_encoder
+          or export_config.export_audio_encoder
+      ):
+        raise ValueError(
+            f'`{TOKEN_INPUT_FLAG}` supports text-only export without'
+            ' `split_cache`.'
+        )
+      return dataclasses.replace(
+          export_config,
+          externalize_embedder=False,
+          single_token_embedder=False,
+      )
+    if not export_config.externalize_embedder:
       export_config = dataclasses.replace(
           export_config,
           externalize_embedder=True,
@@ -114,6 +148,11 @@ class Gemma4Extension(extension_lib.ModelExtension):
   def get_prefill_decode_exportables(self, model_config, export_config):
     """See base class."""
     if model_config.get_text_config().hidden_size_per_layer_input:
+      if use_token_input(export_config):
+        return (
+            gemma4_exportable.LiteRTGemma4TokenInputPrefill,
+            gemma4_exportable.LiteRTGemma4TokenInputGenerate,
+        )
       assert (
           export_config.externalize_embedder
       ), 'External embedder is required for Gemma4.'
@@ -161,14 +200,32 @@ class Gemma4Extension(extension_lib.ModelExtension):
 
   def get_additional_exportables(self, model_config, export_config=None):
     """See base class."""
-    del export_config
-    if not model_config.get_text_config().hidden_size_per_layer_input:
+    if (
+        not model_config.get_text_config().hidden_size_per_layer_input
+        or use_token_input(export_config)
+    ):
       return {}
     return {
         'per_layer_embedder': (
             gemma4_exportable.LiteRTExportableModuleForPerLayerEmbedder
         ),
     }
+
+  def postprocess_prefill_decode_model(
+      self, model_path, model_config, export_config
+  ):
+    """See base class."""
+    text_config = model_config.get_text_config()
+    if not (
+        text_config.hidden_size_per_layer_input
+        and use_token_input(export_config)
+    ):
+      return
+    gemma4_embedding_tables.share_and_split_embedding_tables(
+        model_path,
+        per_layer_width=text_config.num_hidden_layers
+        * text_config.hidden_size_per_layer_input,
+    )
 
   def build_llm_metadata(
       self,

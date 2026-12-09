@@ -439,6 +439,25 @@ class ModelExtension:
     del model_config, export_config
     return {}
 
+  def postprocess_prefill_decode_model(
+      self,
+      model_path: str,
+      model_config: transformers.PretrainedConfig,
+      export_config: exportable_module_config.ExportableModuleConfig,
+  ) -> None:
+    """Rewrites the quantized prefill/decode `.tflite` at `model_path` in place.
+
+    Invoked once after the text prefill/decode model is converted and
+    quantized, before it is packaged. See `model_ext/gemma4/extension.py` for
+    an example. The default leaves the file as it is.
+
+    Args:
+      model_path: Path of the quantized prefill/decode `.tflite` file.
+      model_config: Loaded `PretrainedConfig` for the checkpoint.
+      export_config: Active `ExportableModuleConfig`.
+    """
+    del model_path, model_config, export_config
+
   def get_speech_exportables(
       self,
       model_config: transformers.PretrainedConfig,
@@ -902,6 +921,8 @@ class CompositeModelExtension(ModelExtension):
   - **Map mergers** (`get_additional_exportables`,
     `get_litert_lm_section_types`): Merged in forward order (`dict.update`) so
     later extensions can add keys or override earlier keys.
+  - **File rewrites** (`postprocess_prefill_decode_model`): Run in forward
+    order on the same file.
   """
 
   def __init__(self, extensions: Sequence[ModelExtension]):
@@ -1041,6 +1062,18 @@ class CompositeModelExtension(ModelExtension):
     for ext in self._extensions:
       merged.update(ext.get_additional_exportables(model_config, export_config))
     return merged
+
+  def postprocess_prefill_decode_model(
+      self,
+      model_path: str,
+      model_config: transformers.PretrainedConfig,
+      export_config: exportable_module_config.ExportableModuleConfig,
+  ) -> None:
+    """See base class. Runs every extension's rewrite in forward order."""
+    for ext in self._extensions:
+      ext.postprocess_prefill_decode_model(
+          model_path, model_config, export_config
+      )
 
   def get_speech_exportables(
       self,

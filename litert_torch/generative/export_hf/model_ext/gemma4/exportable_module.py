@@ -241,6 +241,90 @@ class LiteRTExportableModuleForDecoderOnlyLMGenerateExternalEmbedder(
     return embeddings, embeddings_dynamic_shape
 
 
+def _token_input_embeddings(model: Any, tokens: torch.Tensor):
+  """Runs the two embedder lookups inside the decoder signature.
+
+  Returns what the token embedder and the per-layer embedder would return for
+  `tokens`, with the same clamp and output dtype.
+  """
+  # Keep the zero as a 0-d CPU tensor (see the embedder modules).
+  token_ids = torch.maximum(tokens, torch.tensor(0, dtype=torch.int32))
+  embeddings = model.get_input_embeddings()(token_ids)
+  language_model: Any = get_language_model(model)
+  per_layer_embeddings = language_model.get_per_layer_inputs(token_ids, None)
+  return embeddings.to(torch.float32), per_layer_embeddings.to(torch.float32)
+
+
+class LiteRTGemma4TokenInputPrefill(
+    LiteRTExportableModuleForDecoderOnlyLMPrefillExternalEmbedder
+):
+  """Prefill that takes token IDs (`gemma4_token_input`).
+
+  The decoder takes `tokens`, computes both embeddings from them, then
+  continues as the external-embedder module does.
+  """
+
+  _get_input = (
+      base_exportable_module.LiteRTExportableModuleForDecoderOnlyLMPrefill._get_input
+  )
+
+  # pylint: disable=arguments-renamed
+  def forward(  # pyrefly: ignore[bad-override]
+      self,
+      tokens,
+      input_pos,
+      kv_cache,
+      mask,
+      **kwargs,
+  ):
+    embeddings, per_layer_embeddings = _token_input_embeddings(
+        self.model, tokens
+    )
+    return super().forward(
+        embeddings,
+        per_layer_embeddings,
+        input_pos,
+        kv_cache,
+        mask,
+        **kwargs,
+    )
+
+
+class LiteRTGemma4TokenInputGenerate(
+    LiteRTExportableModuleForDecoderOnlyLMGenerateExternalEmbedder
+):
+  """Decode that takes token IDs (`gemma4_token_input`).
+
+  The decoder takes `tokens`, computes both embeddings from them, then
+  continues as the external-embedder module does.
+  """
+
+  _get_input = (
+      base_exportable_module.LiteRTExportableModuleForDecoderOnlyLMGenerate._get_input
+  )
+
+  # pylint: disable=arguments-renamed
+  def forward(  # pyrefly: ignore[bad-override]
+      self,
+      tokens,
+      input_pos,
+      kv_cache,
+      mask,
+      **kwargs,
+  ):
+    embeddings, per_layer_embeddings = _token_input_embeddings(
+        self.model, tokens
+    )
+    return super().forward(
+        embeddings,
+        per_layer_embeddings,
+        input_pos,
+        kv_cache,
+        mask,
+        **kwargs,
+    )
+
+
 class LiteRTExportableModuleForPerLayerEmbedder(torch.nn.Module):
   """Exportable module for embedder."""
 

@@ -1189,6 +1189,9 @@ def export_text_prefill_decode_model(
       quantization_recipe,
       keep_temporary_files=export_config.keep_temporary_files,
   )
+  model_ext_exportables.postprocess_prefill_decode_model(
+      model_path, source_model_artifacts.model_config, export_config
+  )
 
   return dataclasses.replace(
       exported_model_artifacts,

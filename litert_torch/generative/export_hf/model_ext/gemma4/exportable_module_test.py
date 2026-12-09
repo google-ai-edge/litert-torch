@@ -22,6 +22,7 @@ from absl.testing import parameterized
 from litert_torch.generative.export_hf.core import export_lib
 from litert_torch.generative.export_hf.core import exportable_module_config
 from litert_torch.generative.export_hf.core import weights_loader
+from litert_torch.generative.export_hf.core.external_emb import exportable_module as external_emb_module
 from litert_torch.generative.export_hf.core.external_rope import preprocess_model as external_rope_preprocess_model
 from litert_torch.generative.export_hf.core.split_cache import attention as split_cache_attention
 from litert_torch.generative.export_hf.core.split_cache import combined_layers
@@ -735,6 +736,100 @@ class Gemma4ExportableModuleTest(parameterized.TestCase):
     no_ple_cfg = _make_small_multimodal_config(hidden_size_per_layer_input=0)
     updated_no_ple = ext.update_export_config(text_gen_cfg, no_ple_cfg)
     self.assertFalse(updated_no_ple.externalize_embedder)
+
+  def test_extension_token_input_flag(self):
+    ext = extension_lib.resolve_model_extension("gemma4")
+    ple_cfg = _make_small_multimodal_config(hidden_size_per_layer_input=8)
+    token_cfg = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        task=exportable_module_config.ExportTask.TEXT_GENERATION,
+        externalize_embedder=True,
+        single_token_embedder=True,
+        extra_kwargs={"gemma4_token_input": "true"},
+    )
+    updated = ext.update_export_config(token_cfg, ple_cfg)
+    self.assertFalse(updated.externalize_embedder)
+    self.assertFalse(updated.single_token_embedder)
+    self.assertEqual(
+        ext.get_prefill_decode_exportables(ple_cfg, updated),
+        (
+            gemma4_exportable.LiteRTGemma4TokenInputPrefill,
+            gemma4_exportable.LiteRTGemma4TokenInputGenerate,
+        ),
+    )
+    self.assertEqual(ext.get_additional_exportables(ple_cfg, updated), {})
+
+    split_cfg = dataclasses.replace(token_cfg, split_cache=True)
+    with self.assertRaises(ValueError):
+      ext.update_export_config(split_cfg, ple_cfg)
+
+    # Without the flag, the per-layer embedder stays external.
+    default_cfg = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        task=exportable_module_config.ExportTask.TEXT_GENERATION,
+    )
+    updated_default = ext.update_export_config(default_cfg, ple_cfg)
+    self.assertTrue(updated_default.externalize_embedder)
+    self.assertIn(
+        "per_layer_embedder",
+        ext.get_additional_exportables(ple_cfg, updated_default),
+    )
+
+  def test_token_input_matches_external_embedders(self):
+    torch.manual_seed(3)
+    with gemma4_patch.gemma4_litert_patch():
+      cfg = _make_small_text_config()
+      model = modeling_gemma4.Gemma4ForCausalLM(cfg).eval()
+      model.set_attn_implementation("lrt_transposed_attention")
+    text_cfg = cfg.get_text_config()
+    export_cfg = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        cache_length=32,
+        prefill_lengths=[8],
+        extra_kwargs={"gemma4_token_input": True},
+    )
+    embedder = external_emb_module.LiteRTExportableModuleForEmbedder(
+        model.get_input_embeddings()
+    )
+    per_layer_embedder = (
+        gemma4_exportable.LiteRTExportableModuleForPerLayerEmbedder(model)
+    )
+    pairs = (
+        (
+            "prefill_8",
+            gemma4_exportable.LiteRTGemma4TokenInputPrefill,
+            gemma4_exportable.LiteRTExportableModuleForDecoderOnlyLMPrefillExternalEmbedder,
+            "kv_cache",
+        ),
+        (
+            "decode",
+            gemma4_exportable.LiteRTGemma4TokenInputGenerate,
+            gemma4_exportable.LiteRTExportableModuleForDecoderOnlyLMGenerateExternalEmbedder,
+            "logits",
+        ),
+    )
+    with torch.no_grad(), gemma4_patch.patch_gemma4_model(model, export_cfg):
+      for signature, token_cls, external_cls, key in pairs:
+        token_mod = token_cls(model, export_cfg).eval()
+        external_mod = external_cls(model, export_cfg).eval()
+        inputs, _ = token_mod.get_sample_inputs(text_cfg)[signature]
+        self.assertEqual(inputs["tokens"].dtype, torch.int32)
+        self.assertNotIn("embeddings", inputs)
+        tokens = torch.randint(
+            0, text_cfg.vocab_size, inputs["tokens"].shape, dtype=torch.int32
+        )
+        inputs["tokens"] = tokens
+        external_inputs, _ = external_mod.get_sample_inputs(text_cfg)[signature]
+        external_inputs["embeddings"] = embedder(tokens)["embeddings"]
+        external_inputs["per_layer_embeddings"] = per_layer_embedder(tokens)[
+            "embeddings"
+        ]
+        got = token_mod(**inputs)[key]
+        want = external_mod(**external_inputs)[key]
+        torch.testing.assert_close(
+            torch.utils._pytree.tree_leaves(got),
+            torch.utils._pytree.tree_leaves(want),
+        )
 
   def test_fused_attention_per_layer_kv_heads_and_1d_position_ids(self):
     torch.manual_seed(2)
