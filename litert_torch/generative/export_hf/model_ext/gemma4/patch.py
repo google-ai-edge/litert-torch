@@ -258,16 +258,27 @@ try:
           else original_attn.k_proj.out_features // self.head_dim
       )
 
+      # `attention_k_eq_v` layers have no `v_proj`: their values are the
+      # projected keys before `k_norm`, normalized by the scale-free `v_norm`.
+      # With the `odml.qkv_norm_rope` composite, `qkv_proj` repeats the
+      # `k_proj` rows in the value slot, so these layers take the composite
+      # too instead of a split, two RMSNorms, RoPE and the value norm.
+      self.value_from_key = False
       if not self.is_kv_shared_layer:
         self.k_norm = original_attn.k_norm
         self.v_norm = original_attn.v_norm
         self.k_proj = original_attn.k_proj
         self.v_proj = original_attn.v_proj
+        self.value_from_key = (
+            self.v_proj is None and use_qkv_norm_rope_composite
+        )
 
         if self.fuse_qkv:
           parts = {"q_proj": self.q_proj, "k_proj": self.k_proj}
           if self.v_proj is not None:
             parts["v_proj"] = self.v_proj
+          elif self.value_from_key:
+            parts["v_proj"] = self.k_proj
           self.qkv_proj = fused_linear.fuse_linear_modules(
               parts,
               fused_name="qkv_proj",
@@ -276,9 +287,12 @@ try:
 
           self.q_size = self.q_proj.out_features
           self.k_size = self.k_proj.out_features
-          self.v_size = (
-              self.v_proj.out_features if self.v_proj is not None else 0
-          )
+          if self.v_proj is not None:
+            self.v_size = self.v_proj.out_features
+          elif self.value_from_key:
+            self.v_size = self.k_size
+          else:
+            self.v_size = 0
 
     def _get_rope_base(self) -> float:
       rope_base = 500000.0
@@ -447,7 +461,10 @@ try:
         if (
             getattr(self, "use_qkv_norm_rope_composite", False)
             and self.fuse_qkv
-            and self.v_proj is not None
+            and (
+                self.v_proj is not None
+                or getattr(self, "value_from_key", False)
+            )
             and not is_q_dead_in_prefill
         ):
           position_ids = self._resolve_position_ids(
@@ -472,7 +489,9 @@ try:
         else:
           if self.fuse_qkv:
             qkv = self.qkv_proj(hidden_states)
-            if self.v_proj is not None:
+            if self.v_proj is not None or getattr(
+                self, "value_from_key", False
+            ):
               q, k, v = qkv.split(
                   [self.q_size, self.k_size, self.v_size], dim=-1
               )
