@@ -104,14 +104,15 @@ class Inkling2LoopStaticModelHFWrapper(nn.Module):
     if positions.ndim == 1:
       positions = positions.unsqueeze(0)
 
-    # Derive valid_mask for padded prefill chunks so short conv states ignore
-    # trailing padding slots.
-    if valid_mask is None and tokens.shape[1] > 1:
+    # Always derive valid_mask from positions for padded prefill chunks so
+    # short conv states ignore trailing zero-position padding slots even when
+    # core exportable_module passes a token-based mask.
+    if tokens.shape[1] > 1:
       seq_idx = torch.arange(
           tokens.shape[1], device=positions.device, dtype=positions.dtype
       )
       valid_mask = ((positions > 0) | (seq_idx == 0)).to(torch.float32)
-    if valid_mask is not None and valid_mask.ndim == 1:
+    elif valid_mask is not None and valid_mask.ndim == 1:
       valid_mask = valid_mask.unsqueeze(0)
 
     if (

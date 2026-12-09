@@ -191,8 +191,7 @@ def _to_channels_last_conv_weight(tensor: torch.Tensor) -> torch.Tensor:
 
 _LAYER_PARAM_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
 _MSG_QUERY_RE = re.compile(r"^model\.message_input\.queries\.(\d+)$")
-_CONV_TAP_RE = re.compile(r"^(.+)\.conv_taps\.(\d+)$")
-_STATIC_TAP_RE = re.compile(r"^(.+)\.static_taps\.(\d+)$")
+_CONV_WEIGHT_RE = re.compile(r"^(.+)\.conv_weight$")
 
 _CONV_TAP_PREFIX_TO_RAW: dict[str, str] = {
     "self_attn.k_proj.sconv": "attn.k_sconv.weight",
@@ -271,8 +270,12 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
         "use_v2": True,
         "use_jinja_template": True,
         "cache_length": 4096,
+        "apply_gpu_composites": True,
+        "use_sdpa_composite": False,
+        "use_qkv_norm_rope_composite": False,
+        "use_swiglu_composite": False,
+        "use_bool_mask": False,
         "enable_gpu_dynamic_cache": False,
-        "apply_gpu_composites": False,
         "externalize_moe_weights": False,
     }
     if not is_npu:
@@ -341,6 +344,10 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
       model_config: transformers.PretrainedConfig,
   ) -> Any:
     text_cfg = modeling_inkling2_loop_static.unwrap_config(model_config)
+    # Keep `apply_gpu_composites` enabled by default so KV caches use in-place
+    # `odml.cache_update`, attention uses `odml.runtime_bmm`, and all static
+    # and dynamic short convolutions use in-place `odml.short_conv_step`
+    # (activating `AllocationPolicy::kGpuOptimizedInplace` on GPU).
     unsupported_flags = (
         (
             "split_cache",
@@ -348,14 +355,6 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
                 "Inkling2LoopExtension requires unified"
                 " Inkling2LoopLiteRTLMCache for looped KV + short-conv state"
                 " buffers."
-            ),
-        ),
-        (
-            "apply_gpu_composites",
-            (
-                "Dynamic short-conv states on full-attention layers update"
-                " out-of-place in this base CL, requiring"
-                " apply_gpu_composites=False."
             ),
         ),
         (
@@ -718,9 +717,25 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
         return raw.transpose(0, 1).contiguous()
       return None
 
-    conv_tap_m = _CONV_TAP_RE.match(suffix)
-    if conv_tap_m:
-      conv_prefix, tap_idx = conv_tap_m.group(1), int(conv_tap_m.group(2))
+    conv_w_m = _CONV_WEIGHT_RE.match(suffix)
+    if conv_w_m:
+      conv_prefix = conv_w_m.group(1)
+      # Dynamic short-conv (full-attention K/V): checkpoint `static_w` is
+      # `[K, C]` indexed by lag (newest -> oldest); flip to `[1, K, C]`
+      # oldest -> newest for `odml.short_conv_step`.
+      raw_static_key = _STATIC_TAP_PREFIX_TO_RAW.get(conv_prefix)
+      if raw_static_key is not None:
+        tensor = _try_load_with_prefixes(
+            try_load, f"layers.{layer_idx}.{raw_static_key}"
+        )
+        if tensor is None:
+          tensor = try_load(
+              f"model.layers.{layer_idx}.{conv_prefix}.static_weight"
+          )
+        if tensor is not None:
+          return tensor.flip(0).unsqueeze(0).contiguous()
+      # Static short-conv (sliding K/V, post-attn, post-MLP): `[C, 1, K]` ->
+      # `[1, K, C]` oldest -> newest.
       raw_conv_key = _CONV_TAP_PREFIX_TO_RAW.get(conv_prefix)
       tensor = None
       if raw_conv_key is not None:
@@ -732,25 +747,7 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
             f"model.layers.{layer_idx}.{conv_prefix}.conv1d.weight"
         )
       if tensor is not None:
-        cl = _to_channels_last_conv_weight(tensor)
-        return cl[:, tap_idx : tap_idx + 1, :].contiguous()
-      return None
-
-    static_tap_m = _STATIC_TAP_RE.match(suffix)
-    if static_tap_m:
-      static_prefix, tap_idx = static_tap_m.group(1), int(static_tap_m.group(2))
-      raw_static_key = _STATIC_TAP_PREFIX_TO_RAW.get(static_prefix)
-      tensor = None
-      if raw_static_key is not None:
-        tensor = _try_load_with_prefixes(
-            try_load, f"layers.{layer_idx}.{raw_static_key}"
-        )
-      if tensor is None:
-        tensor = try_load(
-            f"model.layers.{layer_idx}.{static_prefix}.static_weight"
-        )
-      if tensor is not None:
-        return tensor[tap_idx].contiguous()
+        return _to_channels_last_conv_weight(tensor)
       return None
 
     raw_suffix = _LAYER_SUFFIX_TO_RAW.get(suffix)

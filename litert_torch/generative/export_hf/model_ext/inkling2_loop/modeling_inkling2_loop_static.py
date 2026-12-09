@@ -36,8 +36,10 @@ import math
 from typing import Any, cast
 
 # Registers torch.ops.tfl.* custom ops on import.
+from litert_torch.backend import composite as composite_lib
 from litert_torch.backend.torch_tfl import _ops as _
 from litert_torch.generative.custom_ops import bmm_4d as bmm_lib
+from litert_torch.generative.export_hf.experimental.composites import runtime_batched_matmul as runtime_bmm_lib
 from litert_torch.generative.layers import moe as moe_lib
 from litert_torch.generative.layers import normalization as norm_lib
 import torch
@@ -609,6 +611,111 @@ class Inkling2LoopRelativePositionBias(nn.Module):
     ).to(rel_states.dtype)
 
 
+def _short_conv_step_decomp(
+    conv_in: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    residual_scale: float,
+    dyn_weight: torch.Tensor | None = None,
+    num_heads: int = 0,
+    num_valid_tokens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """CPU decomposition for static or dynamic `odml.short_conv_step`."""
+  batch_size, seq_len, hidden_size = conv_in.shape
+  k = conv_weight.shape[1]
+  state_len = k - 1
+  padded = torch.cat([conv_state, conv_in], dim=1)
+
+  if dyn_weight is not None and num_heads > 0:
+    head_dim = hidden_size // num_heads
+    dyn_w = dyn_weight.float().view(batch_size, seq_len, num_heads, k)
+    acc: torch.Tensor | None = None
+    for tap_idx in range(k):
+      lag = state_len - tap_idx
+      x_tap_flat = padded[:, tap_idx : tap_idx + seq_len, :]
+      x_tap = x_tap_flat.view(batch_size, seq_len, num_heads, head_dim)
+      dyn_term = (x_tap * dyn_w[:, :, :, lag : lag + 1]).reshape(
+          batch_size, seq_len, hidden_size
+      )
+      term = dyn_term + x_tap_flat * conv_weight[:, tap_idx : tap_idx + 1, :]
+      acc = term if acc is None else (acc + term)
+    assert acc is not None
+    conv_out = acc
+  else:
+    conv_out = padded[:, 0:seq_len, :] * conv_weight[:, 0:1, :]
+    for tap_idx in range(1, k):
+      conv_out = (
+          conv_out
+          + padded[:, tap_idx : tap_idx + seq_len, :]
+          * conv_weight[:, tap_idx : tap_idx + 1, :]
+      )
+
+  if num_valid_tokens is None:
+    next_state = padded[:, -state_len:, :]
+  else:
+    indices = num_valid_tokens.to(torch.int32) + torch.arange(
+        state_len, device=padded.device, dtype=torch.int32
+    )
+    next_state = torch.ops.tfl.gather(padded, indices, 1)
+
+  out = (conv_out + conv_in) * residual_scale
+  return out, next_state
+
+
+def _apply_short_conv_step_composite(
+    conv_in: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    residual_scale: float,
+    dyn_weight: torch.Tensor | None = None,
+    num_heads: int = 0,
+    num_valid_tokens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Emits fused in-place `odml.short_conv_step` for static or dynamic conv."""
+  k = int(conv_weight.shape[1])
+  attrs: dict[str, int | float | bool] = {
+      "conv_L_cache": k,
+      "is_gated": False,
+      "use_silu": False,
+      "residual_scale": float(residual_scale),
+  }
+  if dyn_weight is not None and num_heads > 0:
+    attrs["num_heads"] = int(num_heads)
+  builder = composite_lib.StableHLOCompositeBuilder(
+      name="odml.short_conv_step", attr=attrs
+  )
+  if dyn_weight is not None and num_valid_tokens is not None:
+    conv_in, conv_state, conv_weight, dyn_weight, num_valid_tokens = (
+        builder.mark_inputs(
+            conv_in, conv_state, conv_weight, dyn_weight, num_valid_tokens
+        )
+    )
+  elif dyn_weight is not None:
+    conv_in, conv_state, conv_weight, dyn_weight = builder.mark_inputs(
+        conv_in, conv_state, conv_weight, dyn_weight
+    )
+  elif num_valid_tokens is not None:
+    conv_in, conv_state, conv_weight, num_valid_tokens = builder.mark_inputs(
+        conv_in, conv_state, conv_weight, num_valid_tokens
+    )
+  else:
+    conv_in, conv_state, conv_weight = builder.mark_inputs(
+        conv_in, conv_state, conv_weight
+    )
+
+  out, next_state = _short_conv_step_decomp(
+      conv_in,
+      conv_state,
+      conv_weight,
+      residual_scale=residual_scale,
+      dyn_weight=dyn_weight,
+      num_heads=num_heads,
+      num_valid_tokens=num_valid_tokens,
+  )
+  out, next_state = builder.mark_outputs(out, next_state)
+  return out, next_state
+
+
 class Inkling2LoopShortConvolution(nn.Module):
   """Static depthwise causal conv1d + residual scaled by `1 / sqrt(K + 1)`."""
 
@@ -625,12 +732,10 @@ class Inkling2LoopShortConvolution(nn.Module):
     self.conv_idx = conv_idx
     self.conv_kernel_size = conv_kernel_size
     self.inv_scale = 1.0 / math.sqrt(conv_kernel_size + 1)
-    # One `[1, 1, C]` parameter per tap (oldest -> newest) so causal depthwise
-    # conv emits zero constant-input SLICE or RESHAPE ops on ML Drift GPU.
-    self.conv_taps = nn.ParameterList([
-        nn.Parameter(torch.zeros(1, 1, hidden_size))
-        for _ in range(conv_kernel_size)
-    ])
+    # Channels-last `[1, K, C]` (oldest -> newest) for `odml.short_conv_step`.
+    self.conv_weight = nn.Parameter(
+        torch.zeros(1, conv_kernel_size, hidden_size)
+    )
 
   def forward(
       self,
@@ -640,13 +745,12 @@ class Inkling2LoopShortConvolution(nn.Module):
       valid_mask: torch.Tensor | None = None,
       num_valid_tokens: torch.Tensor | None = None,
       cache_offset: int = 0,
+      apply_gpu_composites: bool = False,
   ) -> torch.Tensor:
     del dynamic_input
     cache_layer_idx = self.layer_idx + cache_offset
     input_dtype = hidden_states.dtype
     x_f32 = hidden_states.float()
-    residual = x_f32
-
     if valid_mask is not None:
       conv_in = x_f32 * valid_mask.unsqueeze(-1).float()
     else:
@@ -662,37 +766,26 @@ class Inkling2LoopShortConvolution(nn.Module):
           device=x_f32.device,
       )
 
-    seq_len = conv_in.shape[1]
-    if seq_len == 1 and num_valid_tokens is None:
-      conv_out = conv_in * self.conv_taps[state_len].float()
-      for k in range(state_len):
-        conv_out = (
-            conv_out + conv_state[:, k : k + 1, :] * self.conv_taps[k].float()
-        )
-      next_state = (
-          torch.cat([conv_state[:, 1:, :], conv_in], dim=1)
-          if state_len > 1
-          else conv_in
+    if apply_gpu_composites and cache is not None:
+      out, next_state = _apply_short_conv_step_composite(
+          conv_in,
+          conv_state,
+          self.conv_weight.float(),
+          residual_scale=self.inv_scale,
+          num_valid_tokens=num_valid_tokens,
       )
-    else:
-      padded = torch.cat([conv_state, conv_in], dim=1)
-      conv_out = padded[:, 0:seq_len, :] * self.conv_taps[0].float()
-      for k in range(1, self.conv_kernel_size):
-        conv_out = (
-            conv_out + padded[:, k : k + seq_len, :] * self.conv_taps[k].float()
-        )
-      if num_valid_tokens is None:
-        next_state = padded[:, -state_len:, :]
-      else:
-        indices = num_valid_tokens.to(torch.int32) + torch.arange(
-            state_len, device=padded.device, dtype=torch.int32
-        )
-        next_state = torch.ops.tfl.gather(padded, indices, 1)
+      cache.set_conv_state(cache_layer_idx, self.conv_idx, next_state)
+      return out.to(input_dtype)
 
+    out, next_state = _short_conv_step_decomp(
+        conv_in,
+        conv_state,
+        self.conv_weight.float(),
+        residual_scale=self.inv_scale,
+        num_valid_tokens=num_valid_tokens,
+    )
     if cache is not None:
       cache.set_conv_state(cache_layer_idx, self.conv_idx, next_state)
-
-    out = (conv_out + residual) * self.inv_scale
     return out.to(input_dtype)
 
 
@@ -717,11 +810,10 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
     self.layer_idx = layer_idx
     self.conv_idx = conv_idx
     self.inv_scale = 1.0 / math.sqrt(2 * conv_kernel_size + 1)
-    # Tap index is backward distance: static_taps[0] weights current token.
-    # Stored as separate `[C]` parameters to avoid constant-input SLICE ops.
-    self.static_taps = nn.ParameterList([
-        nn.Parameter(torch.zeros(hidden_size)) for _ in range(conv_kernel_size)
-    ])
+    # Channels-last `[1, K, C]` (oldest -> newest) for `odml.short_conv_step`.
+    self.conv_weight = nn.Parameter(
+        torch.zeros(1, conv_kernel_size, hidden_size)
+    )
     self.weight_proj: nn.Linear | None = (
         nn.Linear(input_size, num_heads * conv_kernel_size, bias=False)
         if include_weight_proj
@@ -737,21 +829,19 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
       num_valid_tokens: torch.Tensor | None = None,
       cache_offset: int = 0,
       dyn_w_raw: torch.Tensor | None = None,
+      apply_gpu_composites: bool = False,
   ) -> torch.Tensor:
     cache_layer_idx = self.layer_idx + cache_offset
     input_dtype = hidden_states.dtype
-    batch_size, seq_len, _ = hidden_states.shape
-    k = self.conv_kernel_size
-    state_len = k - 1
+    batch_size = hidden_states.shape[0]
+    state_len = self.conv_kernel_size - 1
 
-    # Dynamic weights: [B, T, H_kv, K] (rank 4).
     if dyn_w_raw is None:
       assert self.weight_proj is not None and dynamic_input is not None
       dyn_w_raw = self.weight_proj(dynamic_input)
-    dyn_w = dyn_w_raw.float().view(batch_size, seq_len, self.num_heads, k)
+    dyn_w_f32 = dyn_w_raw.float()
 
     x_f32 = hidden_states.float()
-    residual = x_f32
     if valid_mask is not None:
       conv_in = x_f32 * valid_mask.unsqueeze(-1).float()
     else:
@@ -766,37 +856,30 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
           device=x_f32.device,
       )
 
-    # padded: [B, state_len + T, C] (rank 3).
-    padded = torch.cat([conv_state, conv_in], dim=1)
-
-    # Unroll over lag = 0..K-1 in rank <= 4 without constant SLICE/RESHAPE.
-    acc: torch.Tensor | None = None
-    for lag in range(k):
-      offset = state_len - lag
-      x_lag_flat = padded[:, offset : offset + seq_len, :]  # [B, T, C]
-      x_lag = x_lag_flat.view(
-          batch_size, seq_len, self.num_heads, self.head_dim
+    if apply_gpu_composites and cache is not None:
+      out, next_state = _apply_short_conv_step_composite(
+          conv_in,
+          conv_state,
+          self.conv_weight.float(),
+          residual_scale=self.inv_scale,
+          dyn_weight=dyn_w_f32,
+          num_heads=self.num_heads,
+          num_valid_tokens=num_valid_tokens,
       )
-      dyn_term = (x_lag * dyn_w[:, :, :, lag : lag + 1]).reshape(
-          batch_size, seq_len, self.hidden_size
-      )
-      term = dyn_term + x_lag_flat * self.static_taps[lag].float()
-      acc = term if acc is None else (acc + term)
-
-    assert acc is not None
-    conv_out = acc
-
-    if cache is not None:
-      if num_valid_tokens is None:
-        next_state = padded[:, -state_len:, :]
-      else:
-        indices = num_valid_tokens.to(torch.int32) + torch.arange(
-            state_len, device=padded.device, dtype=torch.int32
-        )
-        next_state = torch.ops.tfl.gather(padded, indices, 1)
       cache.set_conv_state(cache_layer_idx, self.conv_idx, next_state)
+      return out.to(input_dtype)
 
-    out = (conv_out + residual) * self.inv_scale
+    out, next_state = _short_conv_step_decomp(
+        conv_in,
+        conv_state,
+        self.conv_weight.float(),
+        residual_scale=self.inv_scale,
+        dyn_weight=dyn_w_f32,
+        num_heads=self.num_heads,
+        num_valid_tokens=num_valid_tokens,
+    )
+    if cache is not None:
+      cache.set_conv_state(cache_layer_idx, self.conv_idx, next_state)
     return out.to(input_dtype)
 
 
@@ -896,6 +979,7 @@ class Inkling2LoopKeyValueProjection(nn.Module):
       valid_mask: torch.Tensor | None = None,
       num_valid_tokens: torch.Tensor | None = None,
       cache_offset: int = 0,
+      apply_gpu_composites: bool = False,
   ) -> torch.Tensor:
     b, t, _ = hidden_states.shape
     if self.dynamic:
@@ -908,6 +992,7 @@ class Inkling2LoopKeyValueProjection(nn.Module):
           num_valid_tokens=num_valid_tokens,
           cache_offset=cache_offset,
           dyn_w_raw=dyn_w_raw,
+          apply_gpu_composites=apply_gpu_composites,
       )
     else:
       states = self.linear(hidden_states)
@@ -918,6 +1003,7 @@ class Inkling2LoopKeyValueProjection(nn.Module):
           valid_mask=valid_mask,
           num_valid_tokens=num_valid_tokens,
           cache_offset=cache_offset,
+          apply_gpu_composites=apply_gpu_composites,
       )
     states = states.view(b, t, self.num_heads, self.head_dim)
     return self.norm(states).transpose(1, 2)  # [B, H_kv, T, D]
@@ -968,10 +1054,18 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
     num_key_value_groups: int,
     k_ts_idx: int,
     v_ts_idx: int,
+    apply_gpu_composites: bool = False,
+    param_tensor: torch.Tensor | None = None,
 ) -> torch.Tensor:
   """Rank-4 GQA attention with relative bias and per-token attention sinks."""
   b, num_heads, q_len, head_dim = query_states.shape
   num_kv_heads = num_heads // num_key_value_groups
+  use_runtime_bmm = (
+      apply_gpu_composites
+      and param_tensor is not None
+      and k_ts_idx == 2
+      and v_ts_idx == 3
+  )
 
   # GQA head-grouping optimization: fold the `G = num_heads // num_kv_heads`
   # query heads per KV head into the query-sequence axis
@@ -983,7 +1077,12 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
       .to(key_cache.dtype)
       .reshape(b, num_kv_heads, num_key_value_groups * q_len, head_dim)
   )
-  if k_ts_idx == 2:
+  if use_runtime_bmm:
+    assert param_tensor is not None
+    attn_weights = runtime_bmm_lib.runtime_bmm(
+        q_scaled, key_cache, param_tensor, is_global=True, is_src=False
+    )
+  elif k_ts_idx == 2:
     # key_cache: [B, K, S, D] -> bmm_4d contracts last dim D -> [B, K, G*T, S].
     attn_weights = bmm_lib.bmm_4d(q_scaled, key_cache)
   else:
@@ -991,6 +1090,9 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
     attn_weights = torch.matmul(q_scaled, key_cache)
 
   kv_len = attn_weights.shape[-1]
+  neg_fill = torch.full(
+      (1,), -1e4, dtype=attn_weights.dtype, device=attn_weights.device
+  )
   if q_len == 1:
     # Stay in grouped `[B, K, G, S]` layout throughout decode attention to
     # eliminate 4 reshapes per layer (192 GPU dispatches/token).
@@ -998,7 +1100,13 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
         b, num_kv_heads, num_key_value_groups, kv_len
     ).to(attn_weights.dtype)
     if attention_mask is not None:
-      attn_weights = attn_weights + attention_mask.to(attn_weights.dtype)
+      if use_runtime_bmm:
+        # Replace uncomputed tail slots from `runtime_bmm` cleanly with -1e4.
+        attn_weights = torch.where(
+            attention_mask > -1.0, attn_weights, neg_fill
+        )
+      else:
+        attn_weights = attn_weights + attention_mask.to(attn_weights.dtype)
     sinks_grouped = sinks.reshape(b, num_kv_heads, num_key_value_groups, 1)
     combined_logits = torch.cat(
         [attn_weights.float(), sinks_grouped.float()], dim=-1
@@ -1010,7 +1118,12 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
     attn_weights = attn_weights.reshape(b, num_heads, q_len, kv_len)
     attn_weights = attn_weights + position_bias.to(attn_weights.dtype)
     if attention_mask is not None:
-      attn_weights = attn_weights + attention_mask.to(attn_weights.dtype)
+      if use_runtime_bmm:
+        attn_weights = torch.where(
+            attention_mask > -1.0, attn_weights, neg_fill
+        )
+      else:
+        attn_weights = attn_weights + attention_mask.to(attn_weights.dtype)
 
     # Append per-token sink logit, compute fp32 softmax, drop sink column.
     combined_logits = torch.cat([attn_weights.float(), sinks.float()], dim=-1)
@@ -1019,7 +1132,12 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
         b, num_kv_heads, num_key_value_groups * q_len, kv_len
     )
 
-  if v_ts_idx == 3:
+  if use_runtime_bmm:
+    assert param_tensor is not None
+    attn_output = runtime_bmm_lib.runtime_bmm(
+        probs_grouped, value_cache, param_tensor, is_global=True, is_src=True
+    )
+  elif v_ts_idx == 3:
     # value_cache: [B, K, D, S] -> bmm_4d contracts last dim S -> [B, K, G*T, D]
     attn_output = bmm_lib.bmm_4d(probs_grouped, value_cache)
   else:
@@ -1137,6 +1255,8 @@ class Inkling2LoopAttention(nn.Module):
     q_raw, o_gate_raw, rel_raw, sink_raw = q_fused.split(
         [self.q_dim, self.q_dim, self.rel_dim, self.num_heads], dim=-1
     )
+    apply_gpu_composites = bool(kwargs.get("apply_gpu_composites", False))
+    param_tensor = kwargs.get("param_tensor", None)
     query_states = self.q_proj(hidden_states, position_ids, q_raw=q_raw)
     key_states = self.k_proj(
         k_in,
@@ -1144,6 +1264,7 @@ class Inkling2LoopAttention(nn.Module):
         valid_mask=valid_mask,
         num_valid_tokens=num_valid_tokens,
         cache_offset=cache_offset,
+        apply_gpu_composites=apply_gpu_composites,
     )
     value_states = self.v_proj(
         v_in,
@@ -1151,6 +1272,7 @@ class Inkling2LoopAttention(nn.Module):
         valid_mask=valid_mask,
         num_valid_tokens=num_valid_tokens,
         cache_offset=cache_offset,
+        apply_gpu_composites=apply_gpu_composites,
     )
 
     if cache is not None:
@@ -1186,6 +1308,8 @@ class Inkling2LoopAttention(nn.Module):
         num_key_value_groups=self.num_key_value_groups,
         k_ts_idx=k_ts_idx,
         v_ts_idx=v_ts_idx,
+        apply_gpu_composites=apply_gpu_composites,
+        param_tensor=param_tensor,
     )
     return self.o_proj(attn_output, hidden_states, gate_raw=o_gate_raw)
 
@@ -1426,12 +1550,14 @@ class Inkling2LoopStaticDecoderLayer(nn.Module):
         precomputed_rel=precomputed_rel,
         **kwargs,
     )
+    apply_gpu_composites = bool(kwargs.get("apply_gpu_composites", False))
     attn_out = self.post_attention_convolution(
         attn_out,
         cache=cache,
         valid_mask=valid_mask,
         num_valid_tokens=num_valid_tokens,
         cache_offset=cache_offset,
+        apply_gpu_composites=apply_gpu_composites,
     )
 
     residual = h_mid = attn_out.float()
@@ -1457,6 +1583,7 @@ class Inkling2LoopStaticDecoderLayer(nn.Module):
         valid_mask=valid_mask,
         num_valid_tokens=num_valid_tokens,
         cache_offset=cache_offset,
+        apply_gpu_composites=apply_gpu_composites,
     )
     return (residual + mlp_out.float()).to(dtype)
 

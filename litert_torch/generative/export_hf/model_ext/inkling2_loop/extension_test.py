@@ -138,14 +138,22 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
     cfg = _tiny_config()
 
     default_cfg = exportable_module_config.ExportableModuleConfig(
-        model="inkling2_loop", cache_length=16, batch_size=1
+        model="inkling2_loop",
+        cache_length=16,
+        batch_size=1,
+        apply_gpu_composites=True,
+        use_sdpa_composite=False,
+        use_qkv_norm_rope_composite=False,
+        use_swiglu_composite=False,
+        use_bool_mask=False,
+        enable_gpu_dynamic_cache=False,
     )
     updated = ext.update_export_config(default_cfg, cfg)
     self.assertEqual(updated.cache_implementation, "Inkling2LoopLiteRTLMCache")
+    self.assertTrue(updated.apply_gpu_composites)
 
     for flag_name in (
         "split_cache",
-        "apply_gpu_composites",
         "use_sdpa_composite",
         "use_qkv_norm_rope_composite",
         "use_swiglu_composite",
@@ -306,16 +314,15 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
         conv_idx=0,
     )
     with torch.no_grad():
-      for tap in dconv.static_taps:
-        tap.normal_(0.0, 0.2)
+      dconv.conv_weight.normal_(0.0, 0.2)
     x = torch.randn(1, 6, 16)
     dyn_in = torch.randn(1, 6, 32)
     actual = dconv(x, dyn_in)
 
-    # Upstream 5D reference.
+    # Upstream 5D reference (conv_weight is oldest -> newest; flip to lag).
     assert dconv.weight_proj is not None
     dyn_w = dconv.weight_proj(dyn_in).float().view(1, 6, 2, 1, 4)
-    static_w = torch.stack([t.float() for t in dconv.static_taps], dim=0)
+    static_w = dconv.conv_weight[0].float().flip(0)
     w = static_w.T.view(2, 8, 4) + dyn_w
     ctx = F.pad(x.float().transpose(1, 2), (3, 0))
     windows = (
@@ -507,23 +514,24 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
         proj_t, raw["model.llm.layers.0.attn.rel_logits_proj.proj"].T
     )
 
-    conv_tap2 = ext.resolve_checkpoint_tensor(
-        "model.layers.0.post_attention_convolution.conv_taps.2", try_load, cfg
+    conv_w = ext.resolve_checkpoint_tensor(
+        "model.layers.0.post_attention_convolution.conv_weight", try_load, cfg
     )
-    self.assertIsNotNone(conv_tap2)
-    self.assertEqual(tuple(conv_tap2.shape), (1, 1, 32))
+    self.assertIsNotNone(conv_w)
+    self.assertEqual(tuple(conv_w.shape), (1, 4, 32))
     torch.testing.assert_close(
-        conv_tap2.reshape(32),
+        conv_w[0, 2],
         raw["model.llm.layers.0.attn_sconv.weight"][:, 0, 2],
     )
 
-    static_tap3 = ext.resolve_checkpoint_tensor(
-        "model.layers.1.self_attn.k_proj.sconv.static_taps.3", try_load, cfg
+    static_w = ext.resolve_checkpoint_tensor(
+        "model.layers.1.self_attn.k_proj.sconv.conv_weight", try_load, cfg
     )
-    self.assertIsNotNone(static_tap3)
-    self.assertEqual(tuple(static_tap3.shape), (16,))
+    self.assertIsNotNone(static_w)
+    self.assertEqual(tuple(static_w.shape), (1, 4, 16))
+    # Oldest tap (index 0) corresponds to lag 3 in checkpoint static_w.
     torch.testing.assert_close(
-        static_tap3, raw["model.llm.layers.1.attn.k_sconv.static_w"][3]
+        static_w[0, 0], raw["model.llm.layers.1.attn.k_sconv.static_w"][3]
     )
 
     # attn_queries.0 maps to layers.1.attention_input.query (+1 offset).
@@ -1038,7 +1046,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           use_v2=True,
           bundle_litert_lm=True,
           keep_temporary_files=True,
-          apply_gpu_composites=False,
+          apply_gpu_composites=True,
           externalize_weights=False,
           delete_in_memory_params=True,
       )
@@ -1092,7 +1100,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
       const_input_gpu_unsupported_ops = []
       const_gather_bad_dtype_ops = []
       bf16_tensors = []
-      rms_norm_composites = 0
+      composite_counts: dict[str, int] = {}
       const_forbidden_builtins = {
           22: "RESHAPE",
           39: "TRANSPOSE",
@@ -1124,8 +1132,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
             comp_name = getattr(op.builtinOptions2, "name", b"")
             if isinstance(comp_name, bytes):
               comp_name = comp_name.decode("utf-8", errors="ignore")
-            if comp_name == "odml.rms_norm":
-              rms_norm_composites += 1
+            composite_counts[comp_name] = composite_counts.get(comp_name, 0) + 1
           # BuiltinOperator.GATHER_ND == 107, GATHER == 36.
           if builtin == 107:
             gather_nd_ops.append(
@@ -1175,9 +1182,17 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           f" ObjectReader::AddConstInput dtype: {const_gather_bad_dtype_ops}",
       )
       self.assertEmpty(bf16_tensors, f"Found BFLOAT16 tensors: {bf16_tensors}")
-      self.assertGreater(
-          rms_norm_composites, 0, "Expected fused odml.rms_norm composites"
-      )
+      for expected_comp in (
+          "odml.rms_norm",
+          "odml.cache_update",
+          "odml.runtime_bmm",
+          "odml.short_conv_step",
+      ):
+        self.assertGreater(
+            composite_counts.get(expected_comp, 0),
+            0,
+            f"Expected {expected_comp} composites, got {composite_counts}",
+        )
 
 
 if __name__ == "__main__":
