@@ -284,16 +284,15 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
     )
     with torch.no_grad():
       rel.proj_t.normal_(0.0, 0.2)
-    h = torch.randn(1, 5, cfg.hidden_size)
+    rel_raw = torch.randn(1, 5, 4 * cfg.d_rel)
     pos = torch.tensor([[3, 4, 5, 6, 7]], dtype=torch.int32)
     kv_pos = torch.arange(16, dtype=torch.int32)
     rel_dist = pos[0].unsqueeze(1) - kv_pos.unsqueeze(0)  # [5, 16]
 
-    actual = rel(h, rel_dist, pos)
+    actual = rel(rel_raw, rel_dist, pos)
 
     # Upstream reference: (relative_states @ proj).transpose(1, 2).gather(-1,i)
-    assert rel.linear is not None
-    rel_states = rel.norm(rel.linear(h).view(1, 5, 4, cfg.d_rel), pos)
+    rel_states = rel.norm(rel_raw.view(1, 5, 4, cfg.d_rel), pos)
     rel_logits = (rel_states @ rel.proj_t.T).transpose(1, 2)
     gather_idx = rel_dist.clamp(0, 7).long().expand(1, 4, 5, 16)
     expected = rel_logits.gather(-1, gather_idx)
@@ -306,7 +305,6 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
     torch.manual_seed(1)
     dconv = inkling2_static.Inkling2LoopDynamicShortConvolution(
         hidden_size=16,
-        input_size=32,
         num_heads=2,
         conv_kernel_size=4,
         layer_idx=1,
@@ -315,12 +313,11 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
     with torch.no_grad():
       dconv.conv_weight.normal_(0.0, 0.2)
     x = torch.randn(1, 6, 16)
-    dyn_in = torch.randn(1, 6, 32)
-    actual = dconv(x, dyn_in)
+    dyn_w_raw = torch.randn(1, 6, 2 * 4)
+    actual = dconv(x, dyn_w_raw)
 
     # Upstream 5D reference (conv_weight is oldest -> newest; flip to lag).
-    assert dconv.weight_proj is not None
-    dyn_w = dconv.weight_proj(dyn_in).float().view(1, 6, 2, 1, 4)
+    dyn_w = dyn_w_raw.float().view(1, 6, 2, 1, 4)
     static_w = dconv.conv_weight[0].float().flip(0)
     w = static_w.T.view(2, 8, 4) + dyn_w
     ctx = F.pad(x.float().transpose(1, 2), (3, 0))

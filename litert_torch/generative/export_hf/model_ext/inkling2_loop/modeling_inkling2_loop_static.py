@@ -611,17 +611,11 @@ class Inkling2LoopRelativePositionBias(nn.Module):
       num_heads: int,
       rel_extent: int,
       log_scaling: bool,
-      include_linear: bool = True,
   ):
     super().__init__()
     self.num_heads = num_heads
     self.d_rel = config.d_rel
     self.rel_extent = rel_extent
-    self.linear: nn.Linear | None = (
-        nn.Linear(config.hidden_size, num_heads * config.d_rel, bias=False)
-        if include_linear
-        else None
-    )
     if log_scaling:
       self.norm: nn.Module = Inkling2LoopLogScaledL2Clip(
           config, num_heads, config.d_rel, config.rel_l2_clip_threshold
@@ -635,21 +629,17 @@ class Inkling2LoopRelativePositionBias(nn.Module):
 
   def forward(
       self,
-      hidden_states: torch.Tensor,
+      rel_raw: torch.Tensor,
       relative_distance: torch.Tensor,
       position_ids: torch.Tensor,
-      rel_raw: torch.Tensor | None = None,
       precomputed_rel: tuple[torch.Tensor, torch.Tensor] | None = None,
       log_scale_tau: torch.Tensor | None = None,
       apply_gpu_composites: bool = False,
   ) -> torch.Tensor:
-    # hidden_states: [B, T, D]; relative_distance: [T, S] int32.
-    batch_size, seq_len, _ = hidden_states.shape
+    # rel_raw: [B, T, H * d_rel]; relative_distance: [T, S] int32.
+    batch_size, seq_len, _ = rel_raw.shape
     cache_len = relative_distance.shape[1]
 
-    if rel_raw is None:
-      assert self.linear is not None
-      rel_raw = self.linear(hidden_states)
     rel_states = rel_raw.view(batch_size, seq_len, self.num_heads, self.d_rel)
     rel_states = self.norm(
         rel_states,
@@ -831,14 +821,12 @@ class Inkling2LoopShortConvolution(nn.Module):
   def forward(
       self,
       hidden_states: torch.Tensor,
-      dynamic_input: torch.Tensor | None = None,
       cache: Any = None,
       valid_mask: torch.Tensor | None = None,
       num_valid_tokens: torch.Tensor | None = None,
       cache_offset: int = 0,
       apply_gpu_composites: bool = False,
   ) -> torch.Tensor:
-    del dynamic_input
     cache_layer_idx = self.layer_idx + cache_offset
     input_dtype = hidden_states.dtype
     x_f32 = hidden_states.float()
@@ -886,12 +874,10 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
   def __init__(
       self,
       hidden_size: int,
-      input_size: int,
       num_heads: int,
       conv_kernel_size: int,
       layer_idx: int,
       conv_idx: int,
-      include_weight_proj: bool = True,
   ):
     super().__init__()
     self.hidden_size = hidden_size
@@ -905,21 +891,15 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
     self.conv_weight = nn.Parameter(
         torch.zeros(1, conv_kernel_size, hidden_size)
     )
-    self.weight_proj: nn.Linear | None = (
-        nn.Linear(input_size, num_heads * conv_kernel_size, bias=False)
-        if include_weight_proj
-        else None
-    )
 
   def forward(
       self,
       hidden_states: torch.Tensor,
-      dynamic_input: torch.Tensor | None = None,
+      dyn_w_raw: torch.Tensor,
       cache: Any = None,
       valid_mask: torch.Tensor | None = None,
       num_valid_tokens: torch.Tensor | None = None,
       cache_offset: int = 0,
-      dyn_w_raw: torch.Tensor | None = None,
       apply_gpu_composites: bool = False,
   ) -> torch.Tensor:
     cache_layer_idx = self.layer_idx + cache_offset
@@ -927,9 +907,6 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
     batch_size = hidden_states.shape[0]
     state_len = self.conv_kernel_size - 1
 
-    if dyn_w_raw is None:
-      assert self.weight_proj is not None and dynamic_input is not None
-      dyn_w_raw = self.weight_proj(dynamic_input)
     dyn_w_f32 = dyn_w_raw.float()
 
     x_f32 = hidden_states.float()
@@ -975,7 +952,7 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
 
 
 class Inkling2LoopQueryProjection(nn.Module):
-  """Query norm/L2Clip (+ optional log scaling); linear may be fused upstream."""
+  """Post-projection query norm/L2Clip (+ optional log scaling)."""
 
   def __init__(
       self,
@@ -983,16 +960,10 @@ class Inkling2LoopQueryProjection(nn.Module):
       num_heads: int,
       head_dim: int,
       log_scaling: bool,
-      include_linear: bool = True,
   ):
     super().__init__()
     self.num_heads = num_heads
     self.head_dim = head_dim
-    self.linear: nn.Linear | None = (
-        nn.Linear(config.hidden_size, num_heads * head_dim, bias=False)
-        if include_linear
-        else None
-    )
     if log_scaling:
       self.norm: nn.Module = Inkling2LoopLogScaledL2Clip(
           config, num_heads, head_dim, config.qk_l2_clip_threshold
@@ -1004,16 +975,12 @@ class Inkling2LoopQueryProjection(nn.Module):
 
   def forward(
       self,
-      hidden_states: torch.Tensor,
+      q_raw: torch.Tensor,
       position_ids: torch.Tensor,
-      q_raw: torch.Tensor | None = None,
       log_scale_tau: torch.Tensor | None = None,
       apply_gpu_composites: bool = False,
   ) -> torch.Tensor:
-    b, t, _ = hidden_states.shape
-    if q_raw is None:
-      assert self.linear is not None
-      q_raw = self.linear(hidden_states)
+    b, t, _ = q_raw.shape
     states = q_raw.view(b, t, self.num_heads, self.head_dim)
     normed = self.norm(
         states,
@@ -1050,12 +1017,10 @@ class Inkling2LoopKeyValueProjection(nn.Module):
       )
       self.sconv: nn.Module = Inkling2LoopDynamicShortConvolution(
           self.kv_dim,
-          config.hidden_size,
           num_heads,
           config.conv_kernel_size,
           layer_idx,
           conv_idx=conv_idx,
-          include_weight_proj=False,
       )
     else:
       self.linear = nn.Linear(config.hidden_size, self.kv_dim, bias=False)
@@ -1087,18 +1052,17 @@ class Inkling2LoopKeyValueProjection(nn.Module):
       states, dyn_w_raw = fused.split([self.kv_dim, self.dyn_w_dim], dim=-1)
       states = self.sconv(
           states,
+          dyn_w_raw,
           cache=cache,
           valid_mask=valid_mask,
           num_valid_tokens=num_valid_tokens,
           cache_offset=cache_offset,
-          dyn_w_raw=dyn_w_raw,
           apply_gpu_composites=apply_gpu_composites,
       )
     else:
       states = self.linear(hidden_states)
       states = self.sconv(
           states,
-          hidden_states,
           cache=cache,
           valid_mask=valid_mask,
           num_valid_tokens=num_valid_tokens,
@@ -1114,21 +1078,15 @@ class Inkling2LoopKeyValueProjection(nn.Module):
 
 
 class Inkling2LoopGatedOutputProjection(nn.Module):
-  """Sigmoid-gated output projection (gate linear may be fused upstream)."""
+  """Sigmoid-gated output projection consuming pre-projected gate logits."""
 
   def __init__(
       self,
       config: Inkling2LoopTextConfig,
       num_heads: int,
       head_dim: int,
-      include_gate_proj: bool = True,
   ):
     super().__init__()
-    self.gate_proj: nn.Linear | None = (
-        nn.Linear(config.hidden_size, num_heads * head_dim, bias=False)
-        if include_gate_proj
-        else None
-    )
     self.linear = nn.Linear(
         num_heads * head_dim, config.hidden_size, bias=False
     )
@@ -1136,12 +1094,8 @@ class Inkling2LoopGatedOutputProjection(nn.Module):
   def forward(
       self,
       attn_output: torch.Tensor,
-      hidden_states: torch.Tensor,
-      gate_raw: torch.Tensor | None = None,
+      gate_raw: torch.Tensor,
   ) -> torch.Tensor:
-    if gate_raw is None:
-      assert self.gate_proj is not None
-      gate_raw = self.gate_proj(hidden_states)
     gate = torch.sigmoid(gate_raw.float())
     gated = (attn_output.float() * gate).to(self.linear.weight.dtype)
     return self.linear(gated)
@@ -1303,7 +1257,6 @@ class Inkling2LoopAttention(nn.Module):
         self.num_heads,
         self.head_dim,
         log_scaling=is_full,
-        include_linear=False,
     )
     self.k_proj = Inkling2LoopKeyValueProjection(
         config,
@@ -1324,14 +1277,13 @@ class Inkling2LoopAttention(nn.Module):
         dynamic=is_full,
     )
     self.o_proj = Inkling2LoopGatedOutputProjection(
-        config, self.num_heads, self.head_dim, include_gate_proj=False
+        config, self.num_heads, self.head_dim
     )
     self.relative_position_bias = Inkling2LoopRelativePositionBias(
         config,
         self.num_heads,
         self.rel_extent,
         log_scaling=is_full,
-        include_linear=False,
     )
 
   def forward(
@@ -1363,9 +1315,8 @@ class Inkling2LoopAttention(nn.Module):
     param_tensor = kwargs.get("param_tensor", None)
     log_scale_tau = kwargs.get("log_scale_tau", None)
     query_states = self.q_proj(
-        hidden_states,
+        q_raw,
         position_ids,
-        q_raw=q_raw,
         log_scale_tau=log_scale_tau,
         apply_gpu_composites=apply_gpu_composites,
     )
@@ -1397,10 +1348,9 @@ class Inkling2LoopAttention(nn.Module):
       )
 
     position_bias = self.relative_position_bias(
-        hidden_states,
+        rel_raw,
         relative_distance,
         position_ids,
-        rel_raw=rel_raw,
         precomputed_rel=precomputed_rel,
         log_scale_tau=log_scale_tau,
         apply_gpu_composites=apply_gpu_composites,
@@ -1424,7 +1374,7 @@ class Inkling2LoopAttention(nn.Module):
         apply_gpu_composites=apply_gpu_composites,
         param_tensor=param_tensor,
     )
-    return self.o_proj(attn_output, hidden_states, gate_raw=o_gate_raw)
+    return self.o_proj(attn_output, o_gate_raw)
 
 
 class Inkling2LoopTopKRouter(nn.Module):
