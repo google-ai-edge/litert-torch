@@ -59,15 +59,17 @@ class Lfm2ShortConv(modeling_lfm2.Lfm2ShortConv):
     past_key_values = patches_lib.resolve_cache(past_key_values, kwargs)
     del kwargs
     seq_len = hidden_states.shape[1]
+    is_static_seq = isinstance(seq_len, int)
 
     # Compute valid_mask
-    if seq_len == 1:  # Decode
+    if is_static_seq and seq_len == 1:  # Decode
       valid_mask = torch.ones(
           (1,), dtype=torch.bool, device=hidden_states.device
       )
     elif valid_mask is None:
-      # Fallback to cache_position
-      if cache_position is not None:
+      # Fallback to cache_position for static-length padded prefill chunks.
+      # Dynamic-length prefill carries only real tokens with no padding.
+      if is_static_seq and cache_position is not None:
         valid_mask = torch.ones_like(cache_position, dtype=torch.bool)
         valid_mask[1:] = cache_position[1:] > cache_position[:-1]
       else:
@@ -85,7 +87,7 @@ class Lfm2ShortConv(modeling_lfm2.Lfm2ShortConv):
 
     in_proj_out = self.in_proj(hidden_states)
     num_valid_tokens = None
-    if seq_len > 1 and valid_mask is not None:
+    if valid_mask is not None and (not is_static_seq or seq_len > 1):
       num_valid_tokens = (
           valid_mask.to(torch.float32).sum().to(torch.int32).reshape(1)
       )
