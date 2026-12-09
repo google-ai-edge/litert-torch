@@ -52,6 +52,29 @@ def _get_dummy_gemma4_text_config():
   return config
 
 
+def _get_dummy_gemma4_k_eq_v_text_config(layer_types):
+  # Like 26B-A4B and 31B, full-attention layers have a larger head_dim and
+  # fewer key-value heads than sliding layers.
+  config = modeling_gemma4.Gemma4TextConfig(
+      head_dim=16,
+      global_head_dim=32,
+      num_attention_heads=8,
+      num_key_value_heads=2,
+      num_global_key_value_heads=1,
+      attention_k_eq_v=True,
+      num_kv_shared_layers=0,
+      layer_types=layer_types,
+      num_hidden_layers=len(layer_types),
+      hidden_size=64,
+      intermediate_size=128,
+      vocab_size=256,
+      attention_dropout=0.0,
+      hidden_activation="gelu_pytorch_tanh",
+  )
+  config._attn_implementation = "eager"
+  return config
+
+
 class MockCacheLayer:
 
   def __init__(self, k_ts_idx=2, v_ts_idx=3):
@@ -294,6 +317,94 @@ class PatchTest(parameterized.TestCase):
         "QKV Norm RoPE Composite Attention Output Mismatch.\n"
         f"Expected: {expected_output}\nActual: {actual_output}",
     )
+
+  @parameterized.named_parameters(
+      ("composite", True),
+      ("dead_q_prefill", False),
+  )
+  def test_fused_gemma4_attention_k_eq_v_qkv_norm_rope_composite(
+      self, prefill_logits
+  ):
+    config = _get_dummy_gemma4_k_eq_v_text_config(["full_attention"])
+    original_attn = modeling_gemma4.Gemma4TextAttention(config, layer_idx=0)
+    self.assertIsNone(original_attn.v_proj)
+    fused_attn = patch.FusedGemma4TextAttention(
+        original_attn, use_qkv_norm_rope_composite=True
+    )
+    self.assertTrue(fused_attn.value_from_key)
+    q_size = original_attn.q_proj.out_features
+    k_size = original_attn.k_proj.out_features
+    self.assertEqual(fused_attn.qkv_proj.out_features, q_size + 2 * k_size)
+    torch.testing.assert_close(
+        fused_attn.qkv_proj.weight[q_size + k_size :],
+        original_attn.k_proj.weight,
+    )
+
+    batch_size = 2
+    seq_len = 4
+    hidden_states = torch.randn(batch_size, seq_len, config.hidden_size)
+    position_ids = torch.arange(seq_len).unsqueeze(0).expand(batch_size, -1)
+    rotary_emb = modeling_gemma4.Gemma4TextRotaryEmbedding(config)
+    position_embeddings = rotary_emb(
+        hidden_states, position_ids, layer_type="full_attention"
+    )
+    attention_mask = torch.ones(
+        (batch_size, 1, seq_len, seq_len), dtype=torch.bool
+    )
+
+    with torch.no_grad(), mock.patch.object(
+        patch.qkv_norm_rope,
+        "apply_qkv_norm_rope",
+        wraps=patch.qkv_norm_rope.apply_qkv_norm_rope,
+    ) as composite:
+      expected_output, _ = original_attn(
+          hidden_states=hidden_states,
+          position_embeddings=position_embeddings,
+          attention_mask=attention_mask,
+          shared_kv_states={},
+      )
+      actual_output, _ = fused_attn(
+          hidden_states=hidden_states,
+          position_embeddings=position_embeddings,
+          attention_mask=attention_mask,
+          shared_kv_states={},
+          position_ids=position_ids,
+          prefill_logits=prefill_logits,
+      )
+
+    # Without prefill logits, the last KV-owning layer stays off the composite
+    # in prefill and splits `qkv_proj` instead.
+    self.assertEqual(composite.call_count, 1 if prefill_logits else 0)
+    torch.testing.assert_close(
+        actual_output, expected_output, rtol=1e-5, atol=1e-5
+    )
+
+  def test_patch_gemma4_model_k_eq_v_with_gpu_composites(self):
+    torch.manual_seed(0)
+    config = _get_dummy_gemma4_k_eq_v_text_config(
+        ["sliding_attention", "full_attention"]
+    )
+    model = modeling_gemma4.Gemma4ForCausalLM(config).eval()
+
+    input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    with torch.no_grad():
+      expected_logits = model(input_ids=input_ids).logits
+
+    export_config = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        apply_gpu_composites=True,
+    )
+    with patch.patch_gemma4_model(model, export_config):
+      sliding_attn, full_attn = (
+          layer.self_attn for layer in model.model.layers
+      )
+      self.assertFalse(sliding_attn.value_from_key)
+      self.assertTrue(full_attn.value_from_key)
+      with torch.no_grad():
+        actual_logits = model(input_ids=input_ids).logits
+      torch.testing.assert_close(
+          actual_logits, expected_logits, rtol=1e-4, atol=1e-4
+      )
 
   def test_patch_gemma4_model(self):
     config = _get_dummy_gemma4_text_config()
