@@ -502,6 +502,10 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
       valid_rows = min(raw.shape[0], unpadded)
       out = torch.zeros((aligned, raw.shape[1]), dtype=raw.dtype)
       out[:valid_rows].copy_(raw[:valid_rows])
+      if aligned > unpadded:
+        # Keep padded rows near-zero (paired with -1e4 bias) with a strictly
+        # positive per-channel scale so XNNPACK CPU accepts INT8 lm_head.
+        out[unpadded:, 0] = 1e-4
       return out.contiguous()
 
     # 1. Exact key match (already HF-converted state dict).

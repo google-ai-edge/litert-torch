@@ -222,6 +222,9 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           inkling2_static.aligned_lm_head_vocab_size(cfg), 60
       )
 
+      expected_pad = torch.zeros((2, cfg.hidden_size))
+      expected_pad[:, 0] = 1e-4
+
       # Raw checkpoint (`unembed.weight` with `vocab_size` rows).
       raw_unembed = torch.arange(
           vocab_size * cfg.hidden_size, dtype=torch.float32
@@ -236,9 +239,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
       self.assertIsNotNone(resolved_raw)
       self.assertEqual(tuple(resolved_raw.shape), (60, cfg.hidden_size))
       torch.testing.assert_close(resolved_raw[:58], raw_unembed[:58])
-      torch.testing.assert_close(
-          resolved_raw[58:], torch.zeros((2, cfg.hidden_size))
-      )
+      torch.testing.assert_close(resolved_raw[58:], expected_pad)
 
       # Pre-converted HF checkpoint (`lm_head.weight` with only 58 rows).
       hf_lm_head = torch.arange(
@@ -252,9 +253,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
       self.assertIsNotNone(resolved_hf)
       self.assertEqual(tuple(resolved_hf.shape), (60, cfg.hidden_size))
       torch.testing.assert_close(resolved_hf[:58], hf_lm_head)
-      torch.testing.assert_close(
-          resolved_hf[58:], torch.zeros((2, cfg.hidden_size))
-      )
+      torch.testing.assert_close(resolved_hf[58:], expected_pad)
 
       # Synthesized bias masks padded rows to -1e4.
       resolved_bias = ext.resolve_checkpoint_tensor(
@@ -1182,6 +1181,42 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           f" ObjectReader::AddConstInput dtype: {const_gather_bad_dtype_ops}",
       )
       self.assertEmpty(bf16_tensors, f"Found BFLOAT16 tensors: {bf16_tensors}")
+      # Verify sensitive small routing / position / AttnRes weights stay float
+      # (MessageAttentionResidual emits F.linear only if loop_len > block_size)
+      # and no INT8 FC weight has a zero per-channel scale (XNNPACK CPU req).
+      float_fc_hits = {
+          "Inkling2LoopTopKRouter": 0,
+          "Inkling2LoopRelativePositionBias": 0,
+          "Inkling2LoopBlockAttentionResidual": 0,
+      }
+      for sg in fb_model.subgraphs:
+        for op in sg.operators:
+          op_code = fb_model.operatorCodes[op.opcodeIndex]
+          builtin = max(op_code.deprecatedBuiltinCode, op_code.builtinCode)
+          if builtin == qtyping.BuiltinOperator.FULLY_CONNECTED:
+            scope = tfl_flatbuffer_utils.get_op_scope(op, sg.tensors)
+            w_tensor = sg.tensors[op.inputs[1]]
+            for key in float_fc_hits:
+              if key in scope:
+                self.assertEqual(
+                    w_tensor.type,
+                    qtyping.TensorType.FLOAT32,
+                    f"Expected float32 weight for {scope}, got {w_tensor.type}",
+                )
+                float_fc_hits[key] += 1
+            if (
+                w_tensor.type == qtyping.TensorType.INT8
+                and w_tensor.quantization is not None
+                and w_tensor.quantization.scale is not None
+            ):
+              self.assertTrue(
+                  all(s > 0.0 for s in w_tensor.quantization.scale),
+                  f"Zero INT8 scale found in {scope}",
+              )
+      for key, count in float_fc_hits.items():
+        self.assertGreater(
+            count, 0, f"Expected >= 1 float32 FC matching {key}, got 0"
+        )
       for expected_comp in (
           "odml.rms_norm",
           "odml.cache_update",
