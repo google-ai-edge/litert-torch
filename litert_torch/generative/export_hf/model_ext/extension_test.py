@@ -1277,6 +1277,13 @@ class ModelExtensionTest(parameterized.TestCase, googletest.TestCase):
     self.assertIn('decode', exported_programs)
 
   def test_prefill_exports_with_a_dynamic_length_from_one(self):
+    self._check_dynamic_prefill(externalize_embedder=False)
+
+  def test_embeddings_prefill_exports_with_a_dynamic_length_from_one(self):
+    self._check_dynamic_prefill(externalize_embedder=True)
+
+  def _check_dynamic_prefill(self, *, externalize_embedder):
+    input_name = 'embeddings' if externalize_embedder else 'tokens'
     qwen3_cfg = transformers.Qwen3Config(
         vocab_size=64,
         hidden_size=16,
@@ -1292,6 +1299,7 @@ class ModelExtensionTest(parameterized.TestCase, googletest.TestCase):
         prefill_lengths=[8],
         cache_length=16,
         enable_dynamic_shape=True,
+        externalize_embedder=externalize_embedder,
         apply_gpu_composites=False,
     )
     with (
@@ -1306,7 +1314,7 @@ class ModelExtensionTest(parameterized.TestCase, googletest.TestCase):
         )
         prefill = prefill_cls(model, export_cfg).eval()
         inputs, dynamic_shapes = prefill.get_sample_inputs(qwen3_cfg)['prefill']
-        self.assertEqual(dynamic_shapes['tokens'][1].min, 1)
+        self.assertEqual(dynamic_shapes[input_name][1].min, 1)
         exported = torch.export.export(
             prefill, args=(), kwargs=inputs, dynamic_shapes=dynamic_shapes
         ).module()
@@ -1314,7 +1322,7 @@ class ModelExtensionTest(parameterized.TestCase, googletest.TestCase):
         for length in (1, 2):
           with self.subTest(length=length):
             short_inputs, _ = prefill.get_sample_inputs(qwen3_cfg)['prefill']
-            short_inputs['tokens'] = short_inputs['tokens'][:, :length]
+            short_inputs[input_name] = short_inputs[input_name][:, :length]
             short_inputs['input_pos'] = torch.arange(
                 length, dtype=short_inputs['input_pos'].dtype
             )
