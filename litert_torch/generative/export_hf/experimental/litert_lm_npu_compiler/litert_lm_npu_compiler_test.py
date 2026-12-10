@@ -1381,6 +1381,53 @@ class LitertLmNpuCompilerTest(parameterized.TestCase):
     self.assertIn('use_hw_cache_update_for_npu: true', pbtext)
     self.assertIn('use_hw_ple_for_npu: false', pbtext)
 
+  @mock.patch(
+      'litert_torch.generative.export_hf.experimental.litert_lm_npu_compiler.litert_lm_npu_compiler.ApplyPlugin'
+  )
+  def test_vendor_sdk_plugin_dir_and_weights_in_graph(
+      self, mock_apply_plugin_class
+  ):
+    compiled_instances, input_litertlm_path, output_litertlm_path = (
+        self._setup_mock_plugin_and_litertlm(mock_apply_plugin_class)
+    )
+    sdk_root = pathlib.Path(self.test_dir) / 'ai_edge_litert_sdk_qualcomm'
+    sdk_plugin_dir = sdk_root / 'vendors' / 'qualcomm' / 'compiler'
+    sdk_plugin_dir.mkdir(parents=True)
+    sdk_init = sdk_root / '__init__.py'
+    sdk_init.touch()
+
+    recorded_build_kwargs = []
+    orig_build = litertlm_builder.LitertLmFileBuilder.build
+
+    def spy_build(builder_self, stream, **kwargs):
+      recorded_build_kwargs.append(kwargs)
+      return orig_build(builder_self, stream, **kwargs)
+
+    with (
+        mock.patch.object(
+            litert_lm_npu_compiler.importlib.util,
+            'find_spec',
+            return_value=mock.MagicMock(origin=str(sdk_init)),
+        ),
+        mock.patch.object(
+            litertlm_builder.LitertLmFileBuilder,
+            'build',
+            autospec=True,
+            side_effect=spy_build,
+        ),
+    ):
+      litert_lm_npu_compiler.compile_litertlm(
+          input_litertlm=input_litertlm_path,
+          output_litertlm=output_litertlm_path,
+          backend='qualcomm',
+          soc_model='SM8750',
+      )
+
+    self.assertLen(compiled_instances, 1)
+    _, kwargs = compiled_instances[0].call_args
+    self.assertEqual(kwargs['libs'], str(sdk_plugin_dir))
+    self.assertEqual(recorded_build_kwargs, [{'weights_in_model_graph': True}])
+
 
 if __name__ == '__main__':
   absltest.main()

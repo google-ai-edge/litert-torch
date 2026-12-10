@@ -15,6 +15,7 @@
 """Tool for compiling TFLite models inside .litertlm file for NPU."""
 
 import contextlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -671,7 +672,7 @@ def compile_litertlm(
                 subgraphs_to_compile=subgraphs, experimental_capture_stderr=True
             )
 
-            # Resolve plugin directory from ai_edge_litert package
+            # Resolve plugin directory from ai_edge_litert or vendor SDK package
             try:
               apply_plugin_module = sys.modules[ApplyPlugin.__module__]
               if apply_plugin_module:
@@ -687,6 +688,18 @@ def compile_litertlm(
                     plugin_dir = (
                         package_root.parent / 'vendors' / backend / 'compiler'
                     )
+                  if not plugin_dir.exists():
+                    # Fallback for vendor SDK package (ai-edge-litert >= 2.5.0)
+                    sdk_spec = importlib.util.find_spec(
+                        f'ai_edge_litert_sdk_{backend}'
+                    )
+                    if sdk_spec and sdk_spec.origin:
+                      plugin_dir = (
+                          pathlib.Path(sdk_spec.origin).parent
+                          / 'vendors'
+                          / backend
+                          / 'compiler'
+                      )
 
                   if plugin_dir.exists():
                     logging.info('Found plugin directory: %s', plugin_dir)
@@ -772,7 +785,7 @@ def compile_litertlm(
     for model_type in sections_to_clear_constraint:
       builder.remove_backend_constraint(model_type)
     with _open(output_litertlm, 'wb') as f:
-      builder.build(f)
+      builder.build(f, weights_in_model_graph=True)
     logging.info('Done')
 
 
