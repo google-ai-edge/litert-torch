@@ -212,6 +212,10 @@ class ExportableModuleConfig:
   use_swiglu_composite: bool | None = None
   use_qkv_norm_rope_composite: bool | None = None
   use_short_conv_composite: bool | None = None
+  # Whether pre-quantized rotated linear layers emit `odml.rotated_linear`
+  # composites instead of unfused rotation + FC ops. Defaults to False until
+  # the weight externalizer and ML Drift GPU parser land.
+  use_rotated_linear_composite: bool = False
   # Whether to emit the fused `odml.sdpa_transposed` composite in both prefill
   # and decode signatures.
   use_sdpa_composite: bool | None = None

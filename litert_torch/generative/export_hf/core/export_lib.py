@@ -805,7 +805,7 @@ def load_model(
       quant_config = quantization_layer.get_quantization_config(config)
       if quantization_layer.is_supported_quantization_config(quant_config):
         weights_loader = quantization_layer.prepare_quantized_model_for_export(
-            model, quant_config, weights_loader
+            model, quant_config, weights_loader, export_config=export_config
         )
       weights_loader_lib.load_persistent_buffers_(model, weights_loader)
       # `from_config` only initializes `generation_config` from `config.json`.

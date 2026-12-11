@@ -16,28 +16,88 @@
 
 from collections.abc import Callable, Iterator, Mapping
 import contextlib
+import inspect
 from typing import Any
 
 from litert_torch.generative.export_hf.core.quantization_layer import gemma_quant
 import torch
 
 WeightsLoader = gemma_quant.WeightsLoader
+QuantMethodPredicate = Callable[[Mapping[str, Any]], bool]
 
 _QUANT_PARAM_SUFFIXES: dict[str, tuple[str, ...]] = {
     "gemma": gemma_quant.QUANT_PARAM_SUFFIXES,
 }
-_EXPORT_QUANT_METHODS: dict[str, Callable[..., WeightsLoader]] = {}
+_EXPORT_QUANT_METHODS: dict[
+    str, list[tuple[QuantMethodPredicate | None, Callable[..., WeightsLoader]]]
+] = {}
 
 
 def register_export_quant_method(
     quant_method: str,
     prepare_for_export: Callable[..., WeightsLoader],
     param_suffixes: tuple[str, ...] = (),
+    *,
+    predicate: QuantMethodPredicate | None = None,
 ) -> None:
-  """Registers a pre-quantized checkpoint `quant_method` for Converter V2 export."""
-  _EXPORT_QUANT_METHODS[quant_method] = prepare_for_export
+  """Registers a pre-quantized checkpoint `quant_method` for Converter V2 export.
+
+  Multiple handlers may share the same `quant_method` when disambiguated by
+  `predicate(quantization_config_dict)`. Specific predicate handlers are checked
+  before fallback (`predicate=None`) handlers.
+
+  Args:
+    quant_method: The `quantization_config["quant_method"]` string.
+    prepare_for_export: Callback `(model, cfg, weights_loader)` (optionally
+      accepting `export_config=...`) returning a `WeightsLoader`.
+    param_suffixes: Checkpoint parameter suffixes consumed by this handler.
+    predicate: Optional matcher on the plain `quantization_config` dict.
+  """
+  entries = _EXPORT_QUANT_METHODS.setdefault(quant_method, [])
+  for i, (existing_pred, existing_fn) in enumerate(entries):
+    if existing_pred is predicate and existing_fn is prepare_for_export:
+      entries[i] = (predicate, prepare_for_export)
+      break
+    if predicate is None and existing_pred is None:
+      entries[i] = (None, prepare_for_export)
+      break
+  else:
+    entries.append((predicate, prepare_for_export))
   if param_suffixes:
-    _QUANT_PARAM_SUFFIXES[quant_method] = tuple(param_suffixes)
+    existing = _QUANT_PARAM_SUFFIXES.get(quant_method, ())
+    _QUANT_PARAM_SUFFIXES[quant_method] = tuple(
+        dict.fromkeys((*existing, *param_suffixes))
+    )
+
+
+def _resolve_export_quant_method(
+    cfg: Mapping[str, Any],
+) -> Callable[..., WeightsLoader] | None:
+  """Returns the registered handler matching `cfg`, or `None`."""
+  quant_method = cfg.get("quant_method")
+  if not isinstance(quant_method, str):
+    return None
+  entries = _EXPORT_QUANT_METHODS.get(quant_method)
+  if not entries:
+    return None
+  fallback: Callable[..., WeightsLoader] | None = None
+  for predicate, prepare_fn in entries:
+    if predicate is None:
+      fallback = prepare_fn
+    elif predicate(cfg):
+      return prepare_fn
+  return fallback
+
+
+def _accepts_export_config(fn: Callable[..., Any]) -> bool:
+  """Returns whether `fn` accepts an `export_config` keyword argument."""
+  try:
+    params = inspect.signature(fn).parameters
+  except (TypeError, ValueError):
+    return False
+  return "export_config" in params or any(
+      p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+  )
 
 
 def _quant_config_to_dict(quantization_config: Any) -> dict[str, Any] | None:
@@ -87,29 +147,28 @@ def is_supported_quantization_config(quantization_config: Any) -> bool:
   cfg = _quant_config_to_dict(quantization_config)
   if not cfg:
     return False
-  quant_method = cfg.get("quant_method")
-  return isinstance(quant_method, str) and quant_method in _EXPORT_QUANT_METHODS
+  return _resolve_export_quant_method(cfg) is not None
 
 
 def prepare_quantized_model_for_export(
     model: torch.nn.Module,
     quantization_config: Any,
     weights_loader: WeightsLoader,
+    *,
+    export_config: Any = None,
 ) -> WeightsLoader:
   """Prepares a meta-device model with `quantization_config` for V2 export."""
   cfg = _quant_config_to_dict(quantization_config)
   if not cfg:
     raise ValueError("Missing quantization_config.")
-  quant_method = cfg.get("quant_method")
-  prepare_fn = (
-      _EXPORT_QUANT_METHODS.get(quant_method)
-      if isinstance(quant_method, str)
-      else None
-  )
+  prepare_fn = _resolve_export_quant_method(cfg)
   if prepare_fn is None:
+    quant_method = cfg.get("quant_method")
     raise NotImplementedError(
         f"Quantization method {quant_method!r} is not supported yet."
     )
+  if _accepts_export_config(prepare_fn):
+    return prepare_fn(model, cfg, weights_loader, export_config=export_config)
   return prepare_fn(model, cfg, weights_loader)
 
 

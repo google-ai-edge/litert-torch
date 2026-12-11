@@ -771,6 +771,7 @@ def export(
     use_swiglu_composite: bool | None = None,
     use_qkv_norm_rope_composite: bool | None = None,
     use_short_conv_composite: bool | None = None,
+    use_rotated_linear_composite: bool | None = None,
     use_sdpa_composite: bool | None = None,
     use_sdpa_composite_for_vision: bool | None = None,
     apply_gpu_composites: bool | None = None,
@@ -898,6 +899,8 @@ def export(
     use_swiglu_composite: Whether to enable the SwiGLU composite.
     use_qkv_norm_rope_composite: Whether to enable the QKV norm rope composite.
     use_short_conv_composite: Whether to enable the short conv composite.
+    use_rotated_linear_composite: Whether pre-quantized rotated linear layers
+      emit `odml.rotated_linear` composites (defaults to `False`).
     use_sdpa_composite: Whether to enable the fused transposed SDPA composite in
       both prefill and decode signatures.
     use_sdpa_composite_for_vision: Whether the vision encoder (currently Gemma 4
@@ -930,12 +933,12 @@ def export(
       divides every cache length larger than it; smaller buckets and caches of
       any other length (ring buffers, even one larger than a small bucket) use
       plain attention.
-    split_cache_combined_layers: (Experimental, requires split_cache) Whether
-      to pass the KV caches of all layers with the same cache layout as a
-      single K and a single V tensor (kv_cache_k_<g> / kv_cache_v_<g> with the
-      layer as the leading dimension), with single kv_slice_k_<g> /
-      kv_slice_v_<g> outputs per group. Do not depend on this option: it is
-      subject to change or removal without notice.
+    split_cache_combined_layers: (Experimental, requires split_cache) Whether to
+      pass the KV caches of all layers with the same cache layout as a single K
+      and a single V tensor (kv_cache_k_<g> / kv_cache_v_<g> with the layer as
+      the leading dimension), with single kv_slice_k_<g> / kv_slice_v_<g>
+      outputs per group. Do not depend on this option: it is subject to change
+      or removal without notice.
     cache_implementation: The cache implementation to use.
     auto_model_override: Overriding the AutoModel class to use for export.
     use_jinja_template: Whether to use jinja template.
@@ -949,8 +952,8 @@ def export(
     externalize_weights: Whether to move eligible TFLite weight tensors into a
       separate `tflite_weights` section when packaging the `.litertlm` file.
     externalize_moe_weights: With `externalize_weights`, whether to also move
-      the quantized expert weights and block scales of CUSTOM "moe" ops into
-      the `tflite_weights` section. Only the CPU (XNNPACK) backend can run such
+      the quantized expert weights and block scales of CUSTOM "moe" ops into the
+      `tflite_weights` section. Only the CPU (XNNPACK) backend can run such
       bundles for now; the GPU backend rejects externalized "moe" inputs.
     experimental_use_mixed_precision: Whether to enable mixed precision.
     export_vision_encoder: Whether to export the vision encoder.
