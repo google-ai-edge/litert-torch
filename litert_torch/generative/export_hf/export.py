@@ -843,7 +843,8 @@ def export(
 
   Note on built-in `LlmMetadata` and chat template defaults:
     Built-in `ModelExtension`s for several families (`qwen2`, `qwen3`,
-    `qwen3_5`, `lfm2`, `lfm2_vl`, `minicpm5`, `gemma4`, `gemma4_unified`) set
+    `qwen3_5`, `lfm2`, `lfm2_vl`, `minicpm5`, `gemma4`, `gemma4_unified`,
+    `inkling2_loop`, `inkling2_loop_text`) set
     `litert_lm_llm_metadata_override` (fetched from the
     `google-ai-edge/LiteRT-LM` `models/` directory at `LITERT_LM_MODELS_REF`,
     defaulting to `main`) or `jinja_chat_template_override` tuned for official

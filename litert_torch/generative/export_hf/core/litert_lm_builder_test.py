@@ -554,6 +554,12 @@ class BuildLlmMetadataStartTokenTest(parameterized.TestCase):
             "https://raw.githubusercontent.com/google-ai-edge/LiteRT-LM/"
             "4a363c07/models/gemma4/LlmMetadataProto_26b_31b.pbtext",
         )
+        litert_lm_builder.fetch_canonical_metadata("inkling2", ref="4a363c07")
+        self.assertEqual(
+            urlopen_mock.call_args[0][0].full_url,
+            "https://raw.githubusercontent.com/google-ai-edge/LiteRT-LM/"
+            "4a363c07/models/inkling2/LlmMetadataProto.pbtext",
+        )
 
       # Offline fallback uses cached `main` copy.
       with mock.patch.object(

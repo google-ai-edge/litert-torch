@@ -913,6 +913,7 @@ _CANONICAL_LITERT_LM_METADATA_RELPATHS = {
     'gemma4': 'gemma4/LlmMetadataProto.pbtext',
     'gemma4_12b': 'gemma4/LlmMetadataProto_12b.pbtext',
     'gemma4_26b_31b': 'gemma4/LlmMetadataProto_26b_31b.pbtext',
+    'inkling2': 'inkling2/LlmMetadataProto.pbtext',
 }
 CANONICAL_LITERT_LM_FAMILIES = frozenset(
     _CANONICAL_LITERT_LM_METADATA_RELPATHS

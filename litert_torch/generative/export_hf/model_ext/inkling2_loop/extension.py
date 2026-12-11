@@ -269,6 +269,7 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
     export_kwargs: dict[str, Any] = {
         "use_v2": True,
         "use_jinja_template": True,
+        "litert_lm_llm_metadata_override": "inkling2",
         "cache_length": 4096,
         "apply_gpu_composites": True,
         "use_sdpa_composite": False,
@@ -434,20 +435,6 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
     return (
         inkling2_exportable.LiteRTExportableModuleForInkling2LoopPrefill,
         inkling2_exportable.LiteRTExportableModuleForInkling2LoopGenerate,
-    )
-
-  def build_llm_metadata(
-      self,
-      source_model_artifacts: Any,
-      export_config: Any,
-      exported_model_artifacts: Any,
-      llm_metadata: Any,
-  ) -> Any:
-    return inkling2_metadata.build_inkling2_loop_llm_metadata(
-        source_model_artifacts,
-        export_config,
-        exported_model_artifacts,
-        llm_metadata,
     )
 
   def get_executor_metadata_builder(

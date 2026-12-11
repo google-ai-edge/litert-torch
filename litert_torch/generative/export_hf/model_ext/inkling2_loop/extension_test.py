@@ -39,7 +39,6 @@ import torch.nn.functional as F
 
 from litert_quantizer import qtyping
 from litert_quantizer.utils import tfl_flatbuffer_utils
-from litert_lm_builder.runtime.proto import llm_metadata_pb2
 
 try:
   from transformers import core_model_loading  # pylint: disable=g-import-not-at-top
@@ -128,6 +127,9 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
   def test_export_defaults_enable_v2(self):
     defaults = inkling2_ext.Inkling2LoopExtension().get_export_defaults({})
     self.assertTrue(defaults.export_kwargs["use_v2"])
+    self.assertEqual(
+        defaults.export_kwargs["litert_lm_llm_metadata_override"], "inkling2"
+    )
     # Sampler defaults should defer to the checkpoint's generation_config.json.
     self.assertNotIn("sampler_top_k", defaults.export_kwargs)
     self.assertNotIn("sampler_top_p", defaults.export_kwargs)
@@ -771,7 +773,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
     torch.testing.assert_close(idx_logits, full_logits[:, [1, 4], :])
     torch.testing.assert_close(wrapper_out.logits, full_logits[:, -1:, :])
 
-  def test_load_config_llm_metadata_and_missing_recipe_error(self):
+  def test_load_config_and_missing_recipe_error(self):
     ext = inkling2_ext.Inkling2LoopExtension()
     cfg = _tiny_config()
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -800,27 +802,6 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
     with mock.patch.object(os.path, "isfile", return_value=False):
       with self.assertRaisesRegex(FileNotFoundError, "recipe_w4b32_moe.json"):
         ext.get_export_defaults({})
-
-    class _Artifacts:
-      text_model_config = cfg
-      model_config = cfg
-
-    export_cfg = exportable_module_config.ExportableModuleConfig(
-        model="inkling2_loop", cache_length=16, batch_size=1
-    )
-    meta = inkling2_metadata.build_inkling2_loop_llm_metadata(
-        _Artifacts(), export_cfg, None, llm_metadata_pb2.LlmMetadata()
-    )
-    self.assertTrue(meta.supports_thinking)
-    self.assertEqual(meta.max_num_tokens, 16)
-    self.assertEqual(
-        meta.jinja_prompt_template,
-        inkling2_metadata.INKLING2_MINIJINJA_TEMPLATE,
-    )
-    self.assertLen(meta.stop_tokens, 1)
-    self.assertEqual(list(meta.stop_tokens[0].token_ids.ids), [200006])
-    self.assertLen(meta.channels, 1)
-    self.assertEqual(meta.channels[0].channel_name, "thought")
 
   def test_torch_export_prefill_and_decode_rank_le_4(self):
     cfg = _tiny_config()
@@ -956,6 +937,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           quantization_recipe=recipe_path,
           use_v2=True,
           bundle_litert_lm=True,
+          litert_lm_llm_metadata_override="none",
           apply_gpu_composites=False,
           externalize_weights=False,
           delete_in_memory_params=True,
@@ -1041,6 +1023,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
           experimental_use_fp16=False,
           use_v2=True,
           bundle_litert_lm=True,
+          litert_lm_llm_metadata_override="none",
           keep_temporary_files=True,
           apply_gpu_composites=True,
           externalize_weights=False,
