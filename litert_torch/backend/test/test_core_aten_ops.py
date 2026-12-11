@@ -707,6 +707,24 @@ class TestCoreAtenOps(parameterized.TestCase):
   def test_convert_op(self, op, args, kwargs):
     self._run_export_convert_and_compare(op, args, kwargs)
 
+  def test_max_pool2d_with_indices(self):
+    x = rnd(torch.float32, (1, 3, 9, 10))
+    ties = torch.randint(0, 3, (1, 3, 9, 10)).float()
+    configs = [
+        # (input, kernel_size, stride, padding, dilation, ceil_mode)
+        (x, [2, 2], [2, 2], [0, 0], [1, 1], False),
+        (x, [3, 3], [2, 2], [1, 1], [1, 1], False),
+        (x, [3, 3], [1, 1], [1, 1], [2, 2], False),
+        (x, [2, 3], [2, 1], [1, 0], [1, 1], True),
+        (x[0], [3, 3], [2, 2], [1, 1], [1, 1], False),
+        # Ties: PyTorch returns the first max in each window.
+        (ties, [3, 3], [2, 2], [1, 1], [1, 1], False),
+    ]
+    for inp, *args in configs:
+      self._run_export_convert_and_compare(
+          torch.ops.aten.max_pool2d_with_indices, (inp, *args), dict()
+      )
+
   def test_conv_transpose1d(self):
     x = torch.randn(1, 1, 16)
     weight = torch.randn(1, 1, 4)
