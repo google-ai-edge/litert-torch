@@ -22,11 +22,7 @@ import pathlib
 import re
 import sys
 import tempfile
-
-try:
-  import tomllib
-except ImportError:
-  import tomli as tomllib
+import tomllib
 from typing import Any, Sequence
 
 from absl import app

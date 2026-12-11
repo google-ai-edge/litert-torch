@@ -57,7 +57,7 @@ jobs:
     needs: build-stable
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     name: Test Install and Import litert-torch (No TF)
     runs-on:
@@ -178,7 +178,7 @@ jobs:
     needs: publish-stable
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     name: Test Install and Import litert-torch from PyPI
     runs-on:
