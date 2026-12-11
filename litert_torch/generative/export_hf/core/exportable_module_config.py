@@ -174,6 +174,11 @@ class ExportableModuleConfig:
   # ring buffer larger than a small bucket). In FP16, see the value bound in
   # split_cache/attention.py's _blocked_attention.
   attention_kv_block_size: int | None = None
+  # Experimental, requires split_cache. Tile prefill queries in
+  # `split_cache_attention` into blocks of at most this many tokens to bound
+  # peak attention-score activation memory; decode (seq_len=1) and shorter
+  # prefill chunks run untiled. Composes with `attention_kv_block_size`.
+  attention_query_block_size: int | None = None
   # Experimental, requires split_cache. Pass the KV cache of all layers with
   # the same cache layout as one K tensor and one V tensor (layer index as the
   # leading dimension, e.g. kv_cache_k_0: [num_layers, num_kv_heads,
@@ -594,6 +599,9 @@ class ExportableModuleConfig:
     if self.attention_kv_block_size is not None:
       self._validate_attention_kv_block_size()
 
+    if self.attention_query_block_size is not None:
+      self._validate_attention_query_block_size()
+
     if self.sliding_window_ring_buffer_size is not None:
       # Round up to the nearest 32.
       self.sliding_window_ring_buffer_size = (
@@ -632,6 +640,25 @@ class ExportableModuleConfig:
       raise ValueError(
           f"attention_kv_block_size={block} must divide every cache length"
           f" larger than it, got {not_dividing}."
+      )
+
+  def _validate_attention_query_block_size(self) -> None:
+    """Rejects invalid attention_query_block_size values."""
+    block = self.attention_query_block_size
+    if not self.split_cache:
+      task = getattr(self.task, "value", self.task)
+      raise ValueError(
+          "attention_query_block_size requires split_cache (split_cache is off"
+          f" or not supported for task {task})."
+      )
+    if self.enable_dynamic_shape or self.enable_gpu_dynamic_cache:
+      raise ValueError(
+          "attention_query_block_size requires static shapes (no"
+          " enable_dynamic_shape or enable_gpu_dynamic_cache)."
+      )
+    if not isinstance(block, int) or isinstance(block, bool) or block <= 0:
+      raise ValueError(
+          f"attention_query_block_size must be a positive int, got {block!r}."
       )
 
   def _validate_dtype_and_v2_options(self) -> None:

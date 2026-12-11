@@ -784,6 +784,7 @@ def export(
     v_ts_idx: int | None = None,
     split_cache: bool | None = None,
     attention_kv_block_size: int | None = None,
+    attention_query_block_size: int | None = None,
     split_cache_combined_layers: bool | None = None,
     cache_implementation: str | None = None,
     auto_model_override: str | None = None,
@@ -934,6 +935,9 @@ def export(
       divides every cache length larger than it; smaller buckets and caches of
       any other length (ring buffers, even one larger than a small bucket) use
       plain attention.
+    attention_query_block_size: (Experimental, requires split_cache) If set,
+      prefill queries longer than this block size are tiled into blocks of at
+      most this many tokens to reduce peak attention-score activation memory.
     split_cache_combined_layers: (Experimental, requires split_cache) Whether to
       pass the KV caches of all layers with the same cache layout as a single K
       and a single V tensor (kv_cache_k_<g> / kv_cache_v_<g> with the layer as
