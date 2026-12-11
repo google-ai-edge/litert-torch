@@ -115,7 +115,7 @@ setup(
         "fire",
         "sentencepiece",
         "rich",
-        "litert-lm-builder-nightly",
+        "litert-lm-builder>=0.20.1",
         "pillow",
     ],
     entry_points={
