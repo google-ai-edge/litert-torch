@@ -358,5 +358,5 @@ def quantize_model(
         f'Invalid quantization recipe: {quantization_recipe}. Please check'
         ' the recipe name.'
     ) from e
-  qt.quantize().export_model(quantized_model_path, overwrite=True)
+  qt.quantize(serialize_to_path=quantized_model_path, stream_weights=True)
   return quantized_model_path
