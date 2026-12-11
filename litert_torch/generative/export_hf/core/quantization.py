@@ -360,3 +360,84 @@ def quantize_model(
     ) from e
   qt.quantize().export_model(quantized_model_path, overwrite=True)
   return quantized_model_path
+
+
+def fold_embedding_dequantize(model_path: str) -> int:
+  """Folds per-row INT8 DEQUANTIZE ops directly into EMBEDDING_LOOKUP.
+
+  Weight-only recipes (such as `weight_only_wi8_afp32`) emit
+  `DEQUANTIZE(int8_table) -> EMBEDDING_LOOKUP`, which materializes an entire
+  float32 vocabulary table at runtime before indexing a single token. TFLite's
+  `EMBEDDING_LOOKUP` natively reads symmetric per-row INT8 tables and
+  dequantizes only the looked-up rows.
+
+  Args:
+    model_path: Path to a quantized `.tflite` file, modified in place when any
+      `DEQUANTIZE` op is folded.
+
+  Returns:
+    The number of `DEQUANTIZE` ops removed.
+  """
+  from ai_edge_litert import schema_py_generated as schema_fb  # pylint: disable=g-import-not-top
+  from ai_edge_litert.tools import flatbuffer_utils  # pylint: disable=g-import-not-top
+
+  ops = schema_fb.BuiltinOperator
+  model = flatbuffer_utils.read_model(model_path)
+
+  def _op_code(op):
+    oc = model.operatorCodes[op.opcodeIndex]
+    return oc.builtinCode if oc.builtinCode != 0 else oc.deprecatedBuiltinCode
+
+  def _is_direct_int8_embedding_table(tensor) -> bool:
+    if tensor.type != schema_fb.TensorType.INT8:
+      return False
+    q = tensor.quantization
+    if q is None or q.scale is None or len(q.scale) == 0:
+      return False
+    if q.quantizedDimension != 0:
+      return False
+    if q.zeroPoint is not None and any(zp != 0 for zp in q.zeroPoint):
+      return False
+    # Blockwise quantization uses details (BlockwiseQuantization); skip it.
+    if q.details is not None:
+      return False
+    return True
+
+  dropped = 0
+  rewired = 0
+  for sg in model.subgraphs:
+    sg_outputs = set(sg.outputs)
+    dq_to_src: dict[int, int] = {}
+    for op in sg.operators:
+      if _op_code(op) == ops.DEQUANTIZE and len(op.inputs) == 1:
+        src_idx = op.inputs[0]
+        out_idx = op.outputs[0]
+        if out_idx not in sg_outputs and _is_direct_int8_embedding_table(
+            sg.tensors[src_idx]
+        ):
+          dq_to_src[out_idx] = src_idx
+    if not dq_to_src:
+      continue
+
+    for op in sg.operators:
+      if _op_code(op) == ops.EMBEDDING_LOOKUP and len(op.inputs) >= 2:
+        table_idx = op.inputs[1]
+        if table_idx in dq_to_src:
+          op.inputs = [op.inputs[0], dq_to_src[table_idx], *op.inputs[2:]]
+          rewired += 1
+
+    live_inputs = set(sg_outputs)
+    for op in sg.operators:
+      if _op_code(op) != ops.DEQUANTIZE:
+        live_inputs.update(op.inputs)
+    kept = [
+        op
+        for op in sg.operators
+        if _op_code(op) != ops.DEQUANTIZE or op.outputs[0] in live_inputs
+    ]
+    dropped += len(sg.operators) - len(kept)
+    sg.operators = kept
+
+  if rewired > 0:
+    flatbuffer_utils.write_model(model, model_path)
+  return dropped
