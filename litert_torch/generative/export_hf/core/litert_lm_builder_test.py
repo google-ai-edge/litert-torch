@@ -898,6 +898,22 @@ class BuildLlmMetadataStopTokenTest(parameterized.TestCase):
     )
     self.assertEqual(written, [1, 106] + expected_strs)
 
+  def test_auto_thought_channel_sets_is_reasoning_channel(self):
+    tokenizer = _FakeTokenizer(
+        bos_token="<s>", bos_token_id=1, prepends_bos=True
+    )
+    llm_metadata = _build_llm_metadata(
+        tokenizer,
+        chat_templates="{{ bos_token }}<think>{{ content }}</think>",
+    )
+    self.assertLen(llm_metadata.channels, 1)
+    channel = llm_metadata.channels[0]
+    self.assertEqual(channel.channel_name, "thought")
+    self.assertEqual(channel.start, "<think>")
+    self.assertEqual(channel.end, "</think>")
+    if hasattr(channel, "is_reasoning_channel"):
+      self.assertTrue(channel.is_reasoning_channel)
+
 
 if __name__ == "__main__":
   absltest.main()

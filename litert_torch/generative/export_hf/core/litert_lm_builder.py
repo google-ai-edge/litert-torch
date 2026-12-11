@@ -630,6 +630,8 @@ def build_llm_metadata(
       channel.channel_name = 'thought'
       channel.start = '<think>'
       channel.end = '</think>'
+      if hasattr(channel, 'is_reasoning_channel'):
+        channel.is_reasoning_channel = True
 
   return llm_metadata
 
