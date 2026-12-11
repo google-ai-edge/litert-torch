@@ -327,6 +327,10 @@ class ExportableModuleConfig:
       default=None, repr=False
   )
 
+  # For FunctionGemma, use the template (True) or runtime (False) to format
+  # function calls. None uses the bundled template probe.
+  function_gemma_use_template_for_fc_format: bool | None = None
+
   def _normalize_sdpa_composite(self):
     """Normalizes `use_sdpa_composite` and resolves GPU optimization flags.
 
