@@ -249,7 +249,9 @@ def assert_gpu_compatible_tflite(
     tflite_path: str,
     *,
     max_rank: int = 4,
-    forbidden_ops: Collection[int] | None = None,
+    forbidden_ops: Collection[int | str] | None = None,
+    forbid_same_transpose_conv: bool = False,
+    forbid_dynamic_embedding_lookup: bool = False,
 ) -> None:
   """Asserts a TFLite model has no high-rank tensors or forbidden GPU ops.
 
@@ -260,10 +262,17 @@ def assert_gpu_compatible_tflite(
     tflite_path: Path to the `.tflite` flatbuffer file.
     max_rank: Maximum allowed tensor rank (defaults to `4`).
     forbidden_ops: Optional collection of `schema_fb.BuiltinOperator` enum codes
-      to forbid. Defaults to `(BROADCAST_TO, GATHER_ND)`.
+      or attribute names (e.g., `'BROADCAST_TO'`) to forbid. Defaults to
+      `(BROADCAST_TO, GATHER_ND)`.
+    forbid_same_transpose_conv: When True, rejects `TRANSPOSE_CONV` operators
+      using `Padding.SAME` (which cause shape/phase shifts on ML Drift GPU).
+    forbid_dynamic_embedding_lookup: When True, rejects `EMBEDDING_LOOKUP`
+      operators whose table input is not backed by a constant buffer.
 
   Raises:
-    AssertionError: If a tensor exceeds `max_rank` or a forbidden op is present.
+    ValueError: If `forbidden_ops` contains an unknown operator name.
+    AssertionError: If a tensor exceeds `max_rank` or a forbidden op/pattern is
+      present.
   """
   with open(tflite_path, 'rb') as f:
     buf = f.read()
@@ -271,7 +280,15 @@ def assert_gpu_compatible_tflite(
   if forbidden_ops is None:
     forbidden_map = dict(_DEFAULT_FORBIDDEN_GPU_OPS)
   else:
-    forbidden_map = {int(code): str(code) for code in forbidden_ops}
+    forbidden_map: dict[int, str] = {}
+    for entry in forbidden_ops:
+      if isinstance(entry, str):
+        code = getattr(schema_fb.BuiltinOperator, entry, None)
+        if not isinstance(code, int):
+          raise ValueError(f'Unknown BuiltinOperator name: {entry!r}')
+        forbidden_map[int(code)] = entry
+      else:
+        forbidden_map[int(entry)] = str(entry)
 
   for sg_idx in range(model.SubgraphsLength()):
     sg = model.Subgraphs(sg_idx)
@@ -291,6 +308,29 @@ def assert_gpu_compatible_tflite(
             f'Forbidden GPU op {forbidden_map[code]} (code={code}) in '
             f'subgraph[{sg_idx}] of {tflite_path}.'
         )
+      if (
+          forbid_dynamic_embedding_lookup
+          and code == schema_fb.BuiltinOperator.EMBEDDING_LOOKUP
+      ):
+        value_tensor = sg.Tensors(op.Inputs(1))
+        value_buf = model.Buffers(value_tensor.Buffer())
+        if value_buf.DataLength() == 0:
+          raise AssertionError(
+              f'EMBEDDING_LOOKUP op[{op_idx}] in subgraph[{sg_idx}] of '
+              f'{tflite_path} has non-constant table {value_tensor.Name()!r}; '
+              'ML Drift GPU requires constant EMBEDDING_LOOKUP weights.'
+          )
+      if (
+          forbid_same_transpose_conv
+          and code == schema_fb.BuiltinOperator.TRANSPOSE_CONV
+      ):
+        opts = schema_fb.TransposeConvOptions()
+        opts.Init(op.BuiltinOptions().Bytes, op.BuiltinOptions().Pos)
+        if opts.Padding() == schema_fb.Padding.SAME:
+          raise AssertionError(
+              f'TRANSPOSE_CONV op[{op_idx}] in subgraph[{sg_idx}] of '
+              f'{tflite_path} uses Padding.SAME; export with VALID + slice.'
+          )
 
 
 def inspect_litertlm_bundle(

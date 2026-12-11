@@ -105,11 +105,25 @@ class QwenOmniAudioEncoderWrapper(nn.Module):
         chunk_lengths
     ).numpy()
     self.register_buffer("_chunk_lengths", chunk_lengths, persistent=False)
-    self.register_buffer(
-        "_valid_indices",
-        hf_qwen25_rt.get_valid_indices(chunk_lengths),
-        persistent=False,
+    valid_indices = hf_qwen25_rt.get_valid_indices(chunk_lengths).to(
+        torch.int64
     )
+    self._num_valid_frames = int(valid_indices.numel())
+    self._valid_is_prefix = bool(
+        torch.equal(
+            valid_indices,
+            torch.arange(self._num_valid_frames, dtype=torch.int64),
+        )
+    )
+    if not self._valid_is_prefix:
+      total_padded = len(self._chunk_lens) * (
+          (self._max_chunk_len - 1) // 2 + 1
+      )
+      self.register_buffer(
+          "_valid_sel",
+          F.one_hot(valid_indices, num_classes=total_padded).to(torch.float32),
+          persistent=False,
+      )
 
   def forward(self, mel_features: torch.Tensor) -> torch.Tensor:
     """Runs an inlined `audio_tower` forward with static chunking and pooling.
@@ -158,11 +172,21 @@ class QwenOmniAudioEncoderWrapper(nn.Module):
         .unsqueeze(0)
         .to(padded_embed.dtype)
     )
-    hidden_states = torch.index_select(
-        padded_embed.reshape(-1, padded_embed.shape[-1]),
-        0,
-        self._valid_indices,
-    )
+    flat_embed = padded_embed.reshape(-1, padded_embed.shape[-1])
+    # Avoid `F.embedding` on runtime activations (emits `EMBEDDING_LOOKUP` with
+    # a non-constant table, rejected by ML Drift GPU). Full chunks precede the
+    # optional remainder chunk, so valid frames are a contiguous prefix.
+    if self._valid_is_prefix:
+      hidden_states = (
+          flat_embed
+          if flat_embed.shape[0] == self._num_valid_frames
+          else flat_embed[: self._num_valid_frames]
+      )
+    else:
+      hidden_states = F.linear(
+          flat_embed.transpose(0, 1),
+          self._valid_sel.to(dtype=flat_embed.dtype),
+      ).transpose(0, 1)
     for encoder_layer in tower.layers:
       layer_outputs = encoder_layer(
           hidden_states,

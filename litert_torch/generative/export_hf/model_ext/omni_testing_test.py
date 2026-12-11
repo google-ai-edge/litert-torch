@@ -449,6 +449,96 @@ class OmniTestingTest(absltest.TestCase):
         omni_testing.assert_gpu_compatible_tflite(
             add_path, forbidden_ops=(schema_fb.BuiltinOperator.ADD,)
         )
+      with self.assertRaisesRegex(AssertionError, 'Forbidden GPU op ADD'):
+        omni_testing.assert_gpu_compatible_tflite(
+            add_path, forbidden_ops=('ADD',)
+        )
+      self.assertRaisesRegex(
+          ValueError,
+          'Unknown BuiltinOperator name',
+          omni_testing.assert_gpu_compatible_tflite,
+          add_path,
+          forbidden_ops=('NOT_A_REAL_OP',),
+      )
+
+      # SAME vs VALID TRANSPOSE_CONV check.
+      class _SameTConv(nn.Module):
+
+        def __init__(self):
+          super().__init__()
+          self.up = nn.ConvTranspose1d(2, 2, kernel_size=4, stride=2, padding=1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+          return self.up(x)
+
+      class _ValidTConv(nn.Module):
+
+        def __init__(self):
+          super().__init__()
+          self.up = nn.ConvTranspose1d(2, 2, kernel_size=4, stride=2, padding=0)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+          return self.up(x)
+
+      same_tconv_path = os.path.join(tmp, 'same_tconv.tflite')
+      litert_torch.convert(
+          _SameTConv().eval(),
+          sample_kwargs={'x': torch.zeros(1, 2, 4, dtype=torch.float32)},
+      ).export(same_tconv_path)
+      omni_testing.assert_gpu_compatible_tflite(same_tconv_path)
+      with self.assertRaisesRegex(AssertionError, 'Padding.SAME'):
+        omni_testing.assert_gpu_compatible_tflite(
+            same_tconv_path, forbid_same_transpose_conv=True
+        )
+
+      valid_tconv_path = os.path.join(tmp, 'valid_tconv.tflite')
+      litert_torch.convert(
+          _ValidTConv().eval(),
+          sample_kwargs={'x': torch.zeros(1, 2, 4, dtype=torch.float32)},
+      ).export(valid_tconv_path)
+      omni_testing.assert_gpu_compatible_tflite(
+          valid_tconv_path, forbid_same_transpose_conv=True
+      )
+
+      # Dynamic-table vs constant-table EMBEDDING_LOOKUP check.
+      class _DynEmb(nn.Module):
+
+        def forward(
+            self, idx: torch.Tensor, table: torch.Tensor
+        ) -> torch.Tensor:
+          return torch.nn.functional.embedding(idx, table)
+
+      class _ConstEmb(nn.Module):
+
+        def __init__(self):
+          super().__init__()
+          self.emb = nn.Embedding(4, 3)
+
+        def forward(self, idx: torch.Tensor) -> torch.Tensor:
+          return self.emb(idx)
+
+      dyn_emb_path = os.path.join(tmp, 'dyn_emb.tflite')
+      litert_torch.convert(
+          _DynEmb().eval(),
+          sample_kwargs={
+              'idx': torch.tensor([0, 2, 1], dtype=torch.int32),
+              'table': torch.randn(4, 3, dtype=torch.float32),
+          },
+      ).export(dyn_emb_path)
+      omni_testing.assert_gpu_compatible_tflite(dyn_emb_path)
+      with self.assertRaisesRegex(AssertionError, 'non-constant table'):
+        omni_testing.assert_gpu_compatible_tflite(
+            dyn_emb_path, forbid_dynamic_embedding_lookup=True
+        )
+
+      const_emb_path = os.path.join(tmp, 'const_emb.tflite')
+      litert_torch.convert(
+          _ConstEmb().eval(),
+          sample_kwargs={'idx': torch.tensor([0, 2, 1], dtype=torch.int32)},
+      ).export(const_emb_path)
+      omni_testing.assert_gpu_compatible_tflite(
+          const_emb_path, forbid_dynamic_embedding_lookup=True
+      )
 
   def test_write_tiny_wordlevel_tokenizer(self):
     with tempfile.TemporaryDirectory() as tmp:

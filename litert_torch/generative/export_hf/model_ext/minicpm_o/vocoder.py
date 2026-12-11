@@ -538,11 +538,9 @@ class _FlowEncode(nn.Module):
     for enc in self.encoders:
       xs = enc(xs, pos_emb)
 
-    xs_up = (
-        xs.permute(0, 2, 1)
-        .unsqueeze(-1)
-        .expand(b, xs.shape[2], out_tok_len, 2)
-        .reshape(b, xs.shape[2], out_tok_len * 2)
+    xs_c = xs.permute(0, 2, 1).unsqueeze(-1)
+    xs_up = torch.cat([xs_c, xs_c], dim=-1).reshape(
+        b, xs.shape[2], out_tok_len * 2
     )
     xs_up = F.pad(xs_up, (4, 0), mode="constant", value=0.0)
     xs = self.up_conv(xs_up).permute(0, 2, 1)
@@ -715,14 +713,25 @@ class _FlowDit(nn.Module):
   def _estimate(
       self,
       x: torch.Tensor,
-      mu: torch.Tensor,
+      mu: torch.Tensor | None,
       t_val: float,
-      spks: torch.Tensor,
-      cond: torch.Tensor,
+      spk_proj: torch.Tensor | None,
+      cond: torch.Tensor | None,
   ) -> torch.Tensor:
     t_emb = self._embed_timestep(t_val, x.dtype, x.device)
-    h = torch.cat([x, mu, spks, cond], dim=1).permute(0, 2, 1)
-    h = self.in_proj(h)
+    w = self.in_proj.weight
+    m = self.mel_bins
+    if mu is None or cond is None:
+      h = F.linear(x.permute(0, 2, 1), w[:, :m], self.in_proj.bias)
+    else:
+      w_xmc = torch.cat([w[:, :m], w[:, m : 2 * m], w[:, 3 * m :]], dim=1)
+      h = F.linear(
+          torch.cat([x, mu, cond], dim=1).permute(0, 2, 1),
+          w_xmc,
+          self.in_proj.bias,
+      )
+    if spk_proj is not None:
+      h = h + spk_proj
     for blk in self.blocks:
       h = blk(h, t_emb)
     shift, scale = self.final_adaLN_linear(F.silu(t_emb)).chunk(2, dim=-1)
@@ -730,27 +739,26 @@ class _FlowDit(nn.Module):
     return self.final_linear(h).permute(0, 2, 1)
 
   def forward(self, mu: torch.Tensor) -> torch.Tensor:
-    b, m, frames = mu.shape
+    _, m, frames = mu.shape
     spk_n = self.default_spk_emb.to(dtype=mu.dtype, device=mu.device)
     spk_mean_sq = torch.mean(spk_n * spk_n, dim=-1, keepdim=True)
     spk_n = spk_n * (
         torch.rsqrt(torch.clamp(spk_mean_sq, min=1e-5))
         * (1.0 / math.sqrt(float(spk_n.shape[-1])))
     )
-    spks = self.spk_embed_affine_layer(spk_n).unsqueeze(-1).expand(b, m, frames)
+    # Keep speaker projection at `[1, 1, flow_dim]` and broadcast via native
+    # `ADD` in `_estimate` so TFLite never emits a GPU-unsupported
+    # `BROADCAST_TO` over the constant speaker vector.
+    spks_1 = self.spk_embed_affine_layer(spk_n).unsqueeze(1)
+    spk_proj = F.linear(spks_1, self.in_proj.weight[:, 2 * m : 3 * m])
     cond = torch.zeros_like(mu)
     if self.prompt_mel_frames > 0:
       p_frames = min(self.prompt_mel_frames, frames)
-      p_mel = (
-          self.prompt_mel[:, :, :p_frames]
-          .to(dtype=mu.dtype, device=mu.device)
-          .expand(b, m, p_frames)
+      p_mel = self.prompt_mel[:, :, :p_frames].to(
+          dtype=mu.dtype, device=mu.device
       )
       cond = torch.cat([p_mel, cond[:, :, p_frames:]], dim=2)
     x = self.flow_noise[:, :, :frames].to(dtype=mu.dtype, device=mu.device)
-    zero_mu = torch.zeros_like(mu)
-    zero_spks = torch.zeros_like(spks)
-    zero_cond = torch.zeros_like(cond)
     steps = max(1, self.n_timesteps)
     for step in range(steps):
       u0 = float(step) / float(steps)
@@ -758,9 +766,9 @@ class _FlowDit(nn.Module):
       t0 = 1.0 - math.cos(u0 * 0.5 * math.pi)
       t1 = 1.0 - math.cos(u1 * 0.5 * math.pi)
       dt = t1 - t0
-      dphi_cond = self._estimate(x, mu, t0, spks, cond)
+      dphi_cond = self._estimate(x, mu, t0, spk_proj, cond)
       if self.cfg_rate > 0.0:
-        dphi_uncond = self._estimate(x, zero_mu, t0, zero_spks, zero_cond)
+        dphi_uncond = self._estimate(x, None, t0, None, None)
         dphi_dt = (
             1.0 + self.cfg_rate
         ) * dphi_cond - self.cfg_rate * dphi_uncond
@@ -1013,7 +1021,14 @@ class _HiFTGenerator(nn.Module):
         zip(self.ups, self.source_downs, self.source_resblocks, strict=True)
     ):
       x = F.leaky_relu(x, 0.1)
-      x = up(x)
+      # Export with VALID padding (`padding=0`) and explicit slice so ML Drift
+      # GPU computes exact output shapes without its SAME-padding phase shift.
+      if not isinstance(up, nn.ConvTranspose1d):
+        raise TypeError(f"Expected nn.ConvTranspose1d, got {type(up)}")
+      pad = int(up.padding[0])
+      x = F.conv_transpose1d(x, up.weight, up.bias, stride=up.stride, padding=0)
+      if pad > 0:
+        x = x[:, :, pad:-pad]
       if i == 2:
         x = torch.cat([x[:, :, 1:2], x], dim=2)
       si = src_rb(src_down(s_stft))

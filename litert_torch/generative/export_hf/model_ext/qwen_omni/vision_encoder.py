@@ -109,10 +109,29 @@ class QwenOmniVisionEncoderWrapper(nn.Module):
     # ints during `torch.export` tracing.
     self._cu_seqlens: Any = cu_seqlens.numpy()
     self._cu_window_seqlens: Any = cu_window_seqlens.numpy()
-    self.register_buffer("_window_index", window_index, persistent=False)
-    self.register_buffer(
-        "_reverse_indices", torch.argsort(window_index), persistent=False
+    self._window_index = window_index.to(torch.int32)
+    self._needs_window_reorder = not bool(
+        torch.equal(
+            window_index.to(torch.long),
+            torch.arange(self.num_merged_tokens, dtype=torch.long),
+        )
     )
+    if self._needs_window_reorder:
+      # Use constant float32 permutation matrices applied via
+      # `F.linear(x.T, P).T` (`FULLY_CONNECTED` with constant RHS) instead of
+      # `torch.index_select` (`GATHER_ND`), `F.embedding` (dynamic-table
+      # `EMBEDDING_LOOKUP`, rejected by ML Drift GPU), or `torch.matmul(P, x)`
+      # (`(int8, float32)` `BATCH_MATMUL` under `dynamic_wi8_afp32`, rejected by
+      # TFLite CPU).
+      window_perm = F.one_hot(
+          window_index.to(torch.long), num_classes=self.num_merged_tokens
+      ).to(torch.float32)
+      self.register_buffer("_window_perm", window_perm, persistent=False)
+      self.register_buffer(
+          "_reverse_perm",
+          window_perm.transpose(0, 1).contiguous(),
+          persistent=False,
+      )
     with torch.no_grad():
       rotary = visual.rotary_pos_emb
       pos_dev = rotary.inv_freq.device
@@ -163,6 +182,23 @@ class QwenOmniVisionEncoderWrapper(nn.Module):
         channels * self.temporal_patch_size * self.patch_size * self.patch_size,
     )
 
+  def _compute_patches_2d(self, pixel_values: torch.Tensor) -> torch.Tensor:
+    """Rank-<=4 2D patchify in Qwen2.5 merged order (`[N, C * P * P]`)."""
+    bsz, channels, height, width = pixel_values.shape
+    p = self.patch_size
+    grid_h = height // p
+    grid_w = width // p
+    merge = self.spatial_merge_size
+    gh_m = grid_h // merge
+    gw_m = grid_w // merge
+    d_patch = channels * p * p
+    # Keep every reshape/permute strictly rank <= 4 for WebGPU delegation.
+    x = pixel_values.permute(0, 2, 3, 1)
+    x = x.reshape(bsz * grid_h, p, grid_w, p * channels).permute(0, 2, 1, 3)
+    x = x.reshape(bsz * grid_h * grid_w, p * p, channels).permute(0, 2, 1)
+    x = x.reshape(bsz * gh_m, merge, gw_m, merge * d_patch).permute(0, 2, 1, 3)
+    return x.reshape(bsz * grid_h * grid_w, d_patch)
+
   def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
     """Patchifies `pixel_values` and runs HF vision blocks + patch merger.
 
@@ -178,21 +214,30 @@ class QwenOmniVisionEncoderWrapper(nn.Module):
       Merged visual token embeddings of shape
       `[1, num_merged_tokens, out_hidden_size]`.
     """
-    patches = self.compute_patches(pixel_values)
-    # `patch_embed.proj` is a stride-(T, P, P) Conv3d over flattened patch
-    # vectors, mathematically identical to a Linear projection. Using
-    # `F.linear` lowers to FULLY_CONNECTED, avoiding TFLite CPU CONV_3D
-    # hybrid-quantization failures under `dynamic_wi8_afp32`.
+    patches_2d = self._compute_patches_2d(pixel_values)
+    # `patch_embed.proj` is a stride-(T, P, P) Conv3d over temporally repeated
+    # single-frame patches. Summing weights across the temporal kernel dim and
+    # projecting 2D patches via `F.linear` is mathematically exact, keeps all
+    # tensors rank <= 4 for WebGPU, and quantizes cleanly under
+    # `dynamic_wi8_afp32`.
     proj = self.visual.patch_embed.proj
+    w_2d = proj.weight.sum(dim=2).flatten(1)
     hidden = F.linear(
-        patches.to(dtype=proj.weight.dtype),
-        proj.weight.flatten(1),
+        patches_2d.to(dtype=proj.weight.dtype),
+        w_2d,
         proj.bias,
     )
     seq_len = hidden.shape[0]
-    hidden = hidden.reshape(
-        self.num_merged_tokens, self.spatial_merge_unit, -1
-    )[self._window_index, :, :].reshape(seq_len, -1)
+    if self._needs_window_reorder:
+      hidden_2d = hidden.reshape(self.num_merged_tokens, -1)
+      hidden = (
+          F.linear(
+              hidden_2d.transpose(0, 1),
+              self._window_perm.to(dtype=hidden.dtype),
+          )
+          .transpose(0, 1)
+          .reshape(seq_len, -1)
+      )
 
     position_embeddings: Any = (
         (self._rotary_pos_emb[0], self._rotary_pos_emb[1])
@@ -211,4 +256,10 @@ class QwenOmniVisionEncoderWrapper(nn.Module):
           position_embeddings=position_embeddings,
       )
 
-    return self.visual.merger(hidden)[self._reverse_indices, :].unsqueeze(0)
+    merged = self.visual.merger(hidden)
+    if self._needs_window_reorder:
+      merged = F.linear(
+          merged.transpose(0, 1),
+          self._reverse_perm.to(dtype=merged.dtype),
+      ).transpose(0, 1)
+    return merged.unsqueeze(0)

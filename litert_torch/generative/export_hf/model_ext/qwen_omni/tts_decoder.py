@@ -23,11 +23,65 @@ from litert_torch.generative.export_hf.model_ext.qwen_omni import llm
 import torch
 from torch import nn
 import torch.nn.functional as F
+import transformers
+from transformers import masking_utils
 
 if TYPE_CHECKING:
   # pylint: disable=g-import-not-at-top
   from transformers.models.qwen2_5_omni import modeling_qwen2_5_omni as hf_qwen25
   # pylint: enable=g-import-not-at-top
+
+_RANK4_GQA_ATTENTION = "lrt_qwen_omni_rank4_gqa"
+
+
+def _rank4_gqa_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    dropout: float = 0.0,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Rank-<=4 GQA attention folding `n_rep` into `q_len` for WebGPU."""
+  del module, dropout, kwargs
+  bsz, n_q, q_len, head_dim = query.shape
+  n_kv = key.shape[1]
+  n_rep = n_q // n_kv
+  if n_rep == 1:
+    attn_weights = torch.matmul(query, key.transpose(2, 3)) * scaling
+    if attention_mask is not None:
+      attn_weights = attn_weights + attention_mask
+    attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(
+        query.dtype
+    )
+    attn_output = torch.matmul(attn_weights, value)
+    return attn_output.transpose(1, 2).contiguous(), attn_weights
+
+  # Fold `n_rep` into `q_len` so all tensors stay rank <= 4 without repeating
+  # `[B, n_kv, kv_len, head_dim]` via HF `repeat_kv`'s rank-5 expand.
+  q_grouped = query.reshape(bsz, n_kv, n_rep * q_len, head_dim)
+  attn_weights = torch.matmul(q_grouped, key.transpose(2, 3)) * scaling
+  if attention_mask is not None:
+    if q_len == 1 or attention_mask.shape[2] == 1:
+      attn_weights = attn_weights + attention_mask
+    else:
+      attn_weights = attn_weights + torch.cat([attention_mask] * n_rep, dim=2)
+  attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(
+      query.dtype
+  )
+  attn_output = torch.matmul(attn_weights, value)
+  attn_output = attn_output.reshape(bsz, n_q, q_len, head_dim)
+  return attn_output.transpose(1, 2).contiguous(), attn_weights
+
+
+transformers.AttentionInterface.register(
+    _RANK4_GQA_ATTENTION, _rank4_gqa_attention_forward
+)
+masking_utils.ALL_MASK_ATTENTION_FUNCTIONS.register(
+    _RANK4_GQA_ATTENTION, masking_utils.eager_mask
+)
 
 
 class _TalkerFlatKVCache:
@@ -136,7 +190,7 @@ class QwenOmniTtsDecoderWrapper(nn.Module):
     super().__init__()
     self.talker = talker
     llm.ensure_mrope_section(talker.config)
-    talker.model.set_attn_implementation("eager")
+    talker.model.set_attn_implementation(_RANK4_GQA_ATTENTION)
     self.max_cache_len = max_cache_len
     self.num_kv_heads = int(talker.config.num_key_value_heads)
     self.head_dim = int(
@@ -193,7 +247,7 @@ class QwenOmniTtsDecoderWrapper(nn.Module):
     step = torch.clamp(
         c_step_idx.reshape(()).to(torch.int32), 0, self.max_cache_len - 1
     )
-    valid = self._cache_positions <= step
+    valid = self._cache_positions <= step.view(1, 1, 1, 1)
     causal_mask = (1.0 - valid.to(a_cond_emb.dtype)) * (-1e4)
     mask_dict = {lt: causal_mask for lt in self._layer_types}
     kv_cache: Any = _TalkerFlatKVCache(
