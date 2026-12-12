@@ -1190,6 +1190,14 @@ def export_text_prefill_decode_model(
       keep_temporary_files=export_config.keep_temporary_files,
   )
 
+  ext = model_ext_extension.resolve_model_extension(
+      source_model_artifacts.model_config, export_config
+  )
+  if ext is not None:
+    model_path = ext.postprocess_prefill_decode_model(
+        model_path, source_model_artifacts.model_config, export_config
+    )
+
   return dataclasses.replace(
       exported_model_artifacts,
       prefill_decode_model_path=model_path,

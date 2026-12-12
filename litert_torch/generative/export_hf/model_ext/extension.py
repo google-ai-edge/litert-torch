@@ -412,6 +412,31 @@ class ModelExtension:
     del model_config, export_config
     return None
 
+  def postprocess_prefill_decode_model(
+      self,
+      model_path: str,
+      model_config: transformers.PretrainedConfig,
+      export_config: (
+          exportable_module_config.ExportableModuleConfig | None
+      ) = None,
+  ) -> str:
+    """Optional post-conversion pass on the exported prefill/decode `.tflite`.
+
+    Invoked after conversion and post-conversion quantization, before
+    `.litertlm`
+    bundling. Returns the (possibly updated) `.tflite` file path.
+
+    Args:
+      model_path: Path to the exported prefill/decode `.tflite` file.
+      model_config: Loaded `PretrainedConfig` for the checkpoint.
+      export_config: Optional `ExportableModuleConfig` for the export run.
+
+    Returns:
+      Path to the `.tflite` file to package into `.litertlm`.
+    """
+    del model_config, export_config
+    return model_path
+
   def get_additional_exportables(
       self,
       model_config: transformers.PretrainedConfig,
@@ -1112,6 +1137,21 @@ class CompositeModelExtension(ModelExtension):
         ext.matches_checkpoint(model_path, task=task, config_dict=config_dict)
         for ext in self._extensions
     )
+
+  def postprocess_prefill_decode_model(
+      self,
+      model_path: str,
+      model_config: transformers.PretrainedConfig,
+      export_config: (
+          exportable_module_config.ExportableModuleConfig | None
+      ) = None,
+  ) -> str:
+    """See base class."""
+    for ext in self._extensions:
+      model_path = ext.postprocess_prefill_decode_model(
+          model_path, model_config, export_config
+      )
+    return model_path
 
   def get_litert_lm_section_types(self) -> dict[str, Any]:
     """See base class."""
