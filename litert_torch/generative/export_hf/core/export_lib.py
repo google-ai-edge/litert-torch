@@ -1285,6 +1285,8 @@ def export_embedder_model(
       quantization_recipe,
       keep_temporary_files=export_config.keep_temporary_files,
   )
+  if not quantization.is_quant_disabled(quantization_recipe):
+    quantization.fold_embedding_dequantize(model_path)
   return dataclasses.replace(
       exported_model_artifacts,
       embedder_model_path=model_path,

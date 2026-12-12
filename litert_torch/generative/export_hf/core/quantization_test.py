@@ -514,6 +514,64 @@ class QuantizationTest(parameterized.TestCase):
     self.assertTrue(os.path.exists(pass2_path))
     self.assertGreater(os.path.getsize(pass2_path), 0)
 
+  def test_fold_embedding_dequantize_weight_only_wi8(self):
+    from ai_edge_litert import interpreter as interpreter_lib
+    from ai_edge_litert import schema_py_generated as schema_fb
+    from ai_edge_litert.tools import flatbuffer_utils
+    import numpy as np
+
+    class _TinyEmbedder(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.embed = torch.nn.Embedding(32, 16)
+
+      def forward(self, ids):
+        return self.embed(ids)
+
+    torch.manual_seed(7)
+    module = _TinyEmbedder().eval()
+    sample_ids = torch.tensor([[1, 5, 12, 31]], dtype=torch.int32)
+    edge_model = litert_torch.convert(module, (sample_ids,))
+    float_path = os.path.join(
+        self.create_tempdir().full_path, "tiny_embedder.tflite"
+    )
+    edge_model.export(float_path)
+
+    quant_path = quantization.quantize_model(
+        float_path, "weight_only_wi8_afp32"
+    )
+
+    def _run_tflite(path, ids_np):
+      interp = interpreter_lib.Interpreter(model_path=path)
+      interp.allocate_tensors()
+      in_det = interp.get_input_details()[0]
+      out_det = interp.get_output_details()[0]
+      interp.set_tensor(in_det["index"], ids_np)
+      interp.invoke()
+      return interp.get_tensor(out_det["index"]).copy()
+
+    ids_np = sample_ids.numpy()
+    before_out = _run_tflite(quant_path, ids_np)
+
+    dropped = quantization.fold_embedding_dequantize(quant_path)
+    self.assertEqual(dropped, 1)
+
+    fb = flatbuffer_utils.read_model(quant_path)
+    op_codes = [
+        fb.operatorCodes[op.opcodeIndex].builtinCode
+        for sg in fb.subgraphs
+        for op in sg.operators
+    ]
+    self.assertNotIn(schema_fb.BuiltinOperator.DEQUANTIZE, op_codes)
+    self.assertIn(schema_fb.BuiltinOperator.EMBEDDING_LOOKUP, op_codes)
+
+    after_out = _run_tflite(quant_path, ids_np)
+    np.testing.assert_allclose(after_out, before_out, rtol=1e-5, atol=1e-5)
+
+    # Idempotent when called again.
+    self.assertEqual(quantization.fold_embedding_dequantize(quant_path), 0)
+
 
 if __name__ == "__main__":
   absltest.main()
