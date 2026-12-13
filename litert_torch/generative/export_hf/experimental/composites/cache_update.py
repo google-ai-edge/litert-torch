@@ -14,9 +14,16 @@
 # ==============================================================================
 """Optimized GPU cache update operation for attention."""
 
+from typing import Any
+
 from litert_torch.backend import composite
 import litert_torch.generative.custom_ops.dynamic_update_slice as tfl_dus
+from litert_torch.generative.export_hf.experimental.composites import direct_cache_update
 import torch
+
+annotate_kv = direct_cache_update.annotate_kv
+dequantize_kv = direct_cache_update.dequantize_kv
+quantize_kv = direct_cache_update.quantize_kv
 
 
 def int32_one_hot(
@@ -175,8 +182,17 @@ def cache_update(
     k_update_ts_idx: int | None = None,
     v_update_ts_idx: int | None = None,
     write_single_token_in_place: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-  """Cache update composite op for float cache.
+    scale_k: float | None = None,
+    scale_v: float | None = None,
+    k_bits: int = 8,
+    v_bits: int = 8,
+    cache_k_scale: torch.Tensor | None = None,
+    cache_v_scale: torch.Tensor | None = None,
+    group_size: int = 0,
+    extra_attrs: dict[str, Any] | None = None,
+    kv_slice_expressed_dtype: torch.dtype = torch.float32,
+) -> Any:
+  """Cache update composite op for float, static INT8/INT4, or dynamic KV cache.
 
   Args:
     key_proj: New keys; time axis `k_update_ts_idx`.
@@ -212,12 +228,48 @@ def cache_update(
   for ts_idx in (k_ts_idx, v_ts_idx, k_update_ts_idx, v_update_ts_idx):
     assert ts_idx in (2, 3), f"time axis must be 2 or 3, got {ts_idx}"
 
-  attrs = {
+  if (
+      scale_k is not None
+      or scale_v is not None
+      or cache_k_scale is not None
+      or cache_v_scale is not None
+  ):
+    return direct_cache_update.direct_cache_update(
+        key_proj,
+        value_proj,
+        runtime_param_tensor,
+        cache_k,
+        cache_v,
+        indices_k,
+        indices_v,
+        kv_heads=kv_heads,
+        kv_batch_size=kv_batch_size,
+        cache_len=cache_len,
+        head_size=head_size,
+        is_ring_buffer=is_ring_buffer,
+        write_single_token_in_place=write_single_token_in_place,
+        k_ts_idx=k_ts_idx,
+        v_ts_idx=v_ts_idx,
+        k_update_ts_idx=k_update_ts_idx,
+        v_update_ts_idx=v_update_ts_idx,
+        scale_k=scale_k,
+        scale_v=scale_v,
+        k_bits=k_bits,
+        v_bits=v_bits,
+        cache_k_scale=cache_k_scale,
+        cache_v_scale=cache_v_scale,
+        group_size=group_size,
+        extra_attrs=extra_attrs,
+        kv_slice_expressed_dtype=kv_slice_expressed_dtype,
+    )
+
+  attrs: dict[str, Any] = {
       "kv_cache_batch_size": kv_heads * kv_batch_size,
       "cache_size": cache_len,
       "head_size": head_size,
-      "is_ring_buffer": is_ring_buffer,
   }
+  if is_ring_buffer:
+    attrs["is_ring_buffer"] = True
   if (k_update_ts_idx, v_update_ts_idx) != (
       k_ts_idx,
       _default_v_update_ts_idx(v_ts_idx),

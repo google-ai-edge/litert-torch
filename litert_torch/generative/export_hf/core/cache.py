@@ -24,6 +24,7 @@ Shape annotations used here:
   H: head dimension
 """
 
+from collections.abc import Mapping, Sequence
 import copy
 from typing import Any, List, Tuple
 
@@ -130,6 +131,10 @@ def _update_kv_impl(
           is_ring_buffer=False,
           k_ts_idx=k_ts_idx,
           v_ts_idx=v_ts_idx,
+          scale_k=kwargs.get("kv_scale_k", None),
+          scale_v=kwargs.get("kv_scale_v", None),
+          k_bits=int(kwargs.get("kv_k_bits", 8)),
+          v_bits=int(kwargs.get("kv_v_bits", 8)),
       )
       return k, v
 
@@ -173,6 +178,114 @@ def _update_kv_sliding_impl(
   return (new_k, (key_state, k_slice)), (new_v, (value_state, v_slice))
 
 
+_KV_QUANT_KWARG_KEYS = frozenset({
+    "kv_cache_quant_config",
+    "kv_cache_dtype",
+    "kv_scale_k",
+    "kv_scale_v",
+    "kv_k_bits",
+    "kv_v_bits",
+})
+
+
+def _lookup_per_layer(
+    value: Any, layer_index: int | None, default: Any = None
+) -> Any:
+  """Resolves a scalar, `Mapping[int, T]`, or `Sequence[T]` for `layer_index`."""
+  if value is None:
+    return default
+  if isinstance(value, Mapping):
+    if layer_index is None:
+      return default
+    return value.get(layer_index, default)
+  if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+    if layer_index is None or layer_index >= len(value):
+      return default
+    return value[layer_index]
+  return value
+
+
+def _resolve_layer_kv_quant(
+    layer_index: int | None,
+    kwargs: Mapping[str, Any],
+    default_cache_dtype: torch.dtype,
+) -> tuple[
+    float | None, float | None, int, int, torch.dtype, dict[str, Any]
+]:
+  """Resolves per-layer KV scales, bit widths, and cache dtype.
+
+  Supports either:
+    - `kv_cache_quant_config`: a `Mapping[int, entry]` or `Sequence[entry]`
+      where each non-`None` entry is `(scale_k, scale_v)`,
+      `(scale_k, scale_v, k_bits, v_bits)`, or
+      `(scale_k, scale_v, k_bits, v_bits, cache_dtype)`.
+    - Per-layer `Mapping`/`Sequence` (or scalar) values for `kv_scale_k`,
+      `kv_scale_v`, `kv_k_bits`, `kv_v_bits`, and `kv_cache_dtype`.
+
+  When a layer has static KV scales and no explicit `kv_cache_dtype` override,
+  its cache storage dtype defaults to `torch.int8` (for both 8-bit and 4-bit
+  quantized caches); unquantized layers keep `default_cache_dtype`.
+  """
+  layer_kwargs = dict(kwargs)
+  quant_cfg = layer_kwargs.pop("kv_cache_quant_config", None)
+  explicit_dtype_arg = layer_kwargs.pop("kv_cache_dtype", None)
+  raw_scale_k = layer_kwargs.pop("kv_scale_k", None)
+  raw_scale_v = layer_kwargs.pop("kv_scale_v", None)
+  raw_k_bits = layer_kwargs.pop("kv_k_bits", None)
+  raw_v_bits = layer_kwargs.pop("kv_v_bits", None)
+
+  scale_k: float | None = None
+  scale_v: float | None = None
+  k_bits = 8
+  v_bits = 8
+  entry_dtype: torch.dtype | None = None
+
+  entry = _lookup_per_layer(quant_cfg, layer_index, default=None)
+  if entry is not None:
+    if len(entry) == 2:
+      scale_k, scale_v = float(entry[0]), float(entry[1])
+    elif len(entry) == 4:
+      scale_k, scale_v = float(entry[0]), float(entry[1])
+      k_bits, v_bits = int(entry[2]), int(entry[3])
+    elif len(entry) == 5:
+      scale_k, scale_v = float(entry[0]), float(entry[1])
+      k_bits, v_bits = int(entry[2]), int(entry[3])
+      entry_dtype = entry[4]
+    else:
+      raise ValueError(
+          "kv_cache_quant_config entries must be 2-, 4-, or 5-tuples"
+          f" (scale_k, scale_v[, k_bits, v_bits[, dtype]]), got {entry!r}."
+      )
+  else:
+    sk = _lookup_per_layer(raw_scale_k, layer_index, default=None)
+    sv = _lookup_per_layer(raw_scale_v, layer_index, default=None)
+    if sk is not None:
+      scale_k = float(sk)
+    if sv is not None:
+      scale_v = float(sv)
+    kb = _lookup_per_layer(raw_k_bits, layer_index, default=8)
+    vb = _lookup_per_layer(raw_v_bits, layer_index, default=8)
+    k_bits = int(kb) if kb is not None else 8
+    v_bits = int(vb) if vb is not None else 8
+
+  layer_dtype = _lookup_per_layer(
+      explicit_dtype_arg, layer_index, default=entry_dtype
+  )
+  if layer_dtype is None:
+    layer_dtype = (
+        torch.int8
+        if (scale_k is not None and scale_v is not None)
+        else default_cache_dtype
+    )
+
+  if scale_k is not None and scale_v is not None:
+    layer_kwargs["kv_scale_k"] = scale_k
+    layer_kwargs["kv_scale_v"] = scale_v
+    layer_kwargs["kv_k_bits"] = k_bits
+    layer_kwargs["kv_v_bits"] = v_bits
+  return scale_k, scale_v, k_bits, v_bits, layer_dtype, layer_kwargs
+
+
 class LiteRTLMCacheLayer(cache_base_lib.LiteRTLMCacheLayerMixin):
   """Optimized Cache layer class for HuggingFace integration."""
 
@@ -208,6 +321,10 @@ class LiteRTLMCacheLayer(cache_base_lib.LiteRTLMCacheLayerMixin):
     self.head_dim = self.v_cache_shape[v_head_dim_idx]
 
     self.additional_states = kwargs.get("additional_states", None)
+    self.kv_scale_k = kwargs.get("kv_scale_k", None)
+    self.kv_scale_v = kwargs.get("kv_scale_v", None)
+    self.kv_k_bits = int(kwargs.get("kv_k_bits", 8))
+    self.kv_v_bits = int(kwargs.get("kv_v_bits", 8))
 
     self.cumulative_length = 0
 
@@ -243,9 +360,11 @@ class LiteRTLMCacheLayer(cache_base_lib.LiteRTLMCacheLayerMixin):
     cache_kwargs = self.get_cache_runtime_args()
     seq_len = key_states.shape[2]
     self.cumulative_length += seq_len
-    key_states = key_states.to(self.keys.dtype)  # pyrefly: ignore[missing-attribute]
+    if self.keys.is_floating_point():  # pyrefly: ignore[missing-attribute]
+      key_states = key_states.to(self.keys.dtype)  # pyrefly: ignore[missing-attribute]
 
-    value_states = value_states.to(self.values.dtype)  # pyrefly: ignore[missing-attribute]
+    if self.values.is_floating_point():  # pyrefly: ignore[missing-attribute]
+      value_states = value_states.to(self.values.dtype)  # pyrefly: ignore[missing-attribute]
 
     if not cache_kwargs.get("kv_slice_preprocessed", False):
       if self.k_ts_idx == 3:
@@ -277,6 +396,11 @@ class LiteRTLMCacheLayer(cache_base_lib.LiteRTLMCacheLayerMixin):
       cache_position = cache_position.unsqueeze(0)
     merged_kwargs = {**kwargs, **cache_kwargs}
     merged_kwargs.pop("cache_position", None)
+    if self.kv_scale_k is not None and self.kv_scale_v is not None:
+      merged_kwargs.setdefault("kv_scale_k", self.kv_scale_k)
+      merged_kwargs.setdefault("kv_scale_v", self.kv_scale_v)
+      merged_kwargs.setdefault("kv_k_bits", self.kv_k_bits)
+      merged_kwargs.setdefault("kv_v_bits", self.kv_v_bits)
     apply_gpu_composites = merged_kwargs.get("apply_gpu_composites", False)
     enable_ring_buffer = merged_kwargs.get("enable_ring_buffer", False)
     if apply_gpu_composites and enable_ring_buffer and self.is_sliding:
@@ -459,7 +583,10 @@ class LiteRTLMCacheLayer(cache_base_lib.LiteRTLMCacheLayerMixin):
             model_config, layer_index, export_config
         )
     )
-    cache_dtype = export_config.get_cache_dtype()
+    default_cache_dtype = export_config.get_cache_dtype()
+    _, _, _, _, cache_dtype, layer_kwargs = _resolve_layer_kv_quant(
+        layer_index, kwargs, default_cache_dtype
+    )
     keys = torch.zeros(k_cache_shape, dtype=cache_dtype)
     values = torch.zeros(v_cache_shape, dtype=cache_dtype)
     return cls(
@@ -468,12 +595,34 @@ class LiteRTLMCacheLayer(cache_base_lib.LiteRTLMCacheLayerMixin):
         k_ts_idx=export_config.k_ts_idx,  # pyrefly: ignore[bad-argument-type]
         v_ts_idx=export_config.v_ts_idx,  # pyrefly: ignore[bad-argument-type]
         layer_type=layer_type,
-        **kwargs,
+        **layer_kwargs,
     )
 
   def to(self, *args, **kwargs) -> "LiteRTLMCacheLayer":
-    """Moves the key/value tensors, e.g. to the model's device."""
+    """Moves the key/value tensors, e.g. to the model's device.
+
+    Preserves integer storage dtype on quantized caches (`kv_scale_k` /
+    `kv_scale_v` set or non-floating tensors) so calling `.to(torch.float16)` or
+    `.to(device, dtype)` never casts quantized INT8/INT4 caches to float.
+    """
     assert self.keys is not None and self.values is not None
+    is_quantized = (
+        self.kv_scale_k is not None and self.kv_scale_v is not None
+    ) or (
+        not self.keys.is_floating_point()
+        or not self.values.is_floating_point()
+    )
+    if is_quantized:
+      device = kwargs.get("device", None)
+      if device is None and args:
+        if isinstance(args[0], (torch.device, str)):
+          device = args[0]
+        elif isinstance(args[0], torch.Tensor):
+          device = args[0].device
+      if device is not None:
+        self.keys = self.keys.to(device=device)
+        self.values = self.values.to(device=device)
+      return self
     self.keys = self.keys.to(*args, **kwargs)
     self.values = self.values.to(*args, **kwargs)
     return self
@@ -871,17 +1020,20 @@ class LiteRTLMHybridCacheLayer(LiteRTLMCacheLayer):
           "A hybrid layer needs the Mamba2 fields of the model config."
       )
     c_state_shape, r_state_shape = mamba2_shapes
-    cache_dtype = export_config.get_cache_dtype()
+    default_cache_dtype = export_config.get_cache_dtype()
+    _, _, _, _, kv_cache_dtype, layer_kwargs = _resolve_layer_kv_quant(
+        layer_index, kwargs, default_cache_dtype
+    )
     return cls(
-        torch.zeros(k_cache_shape, dtype=cache_dtype),
-        torch.zeros(v_cache_shape, dtype=cache_dtype),
-        torch.zeros(c_state_shape, dtype=cache_dtype),
+        torch.zeros(k_cache_shape, dtype=kv_cache_dtype),
+        torch.zeros(v_cache_shape, dtype=kv_cache_dtype),
+        torch.zeros(c_state_shape, dtype=default_cache_dtype),
         # Float32, as in a Mamba2 `LiteRTLMConvCacheLayer`.
         torch.zeros(r_state_shape, dtype=torch.float32),
         batch_size=batch_size,
         k_ts_idx=export_config.k_ts_idx,  # pyrefly: ignore[bad-argument-type]
         v_ts_idx=export_config.v_ts_idx,  # pyrefly: ignore[bad-argument-type]
-        **kwargs,
+        **layer_kwargs,
     )
 
   def to(self, *args, **kwargs) -> "LiteRTLMHybridCacheLayer":
@@ -929,12 +1081,19 @@ class LiteRTLMCache(cache_base_lib.LiteRTLMCacheMixin):
       if hasattr(model_config, "layer_types"):
         layer_type = model_config.layer_types[layer_index]
       layer_class = LAYER_TYPE_TO_CLASS.get(layer_type, LiteRTLMCacheLayer)
+      layer_kwargs = (
+          kwargs
+          if issubclass(layer_class, LiteRTLMCacheLayer)
+          else {
+              k: v for k, v in kwargs.items() if k not in _KV_QUANT_KWARG_KEYS
+          }
+      )
       layers.append(
           layer_class.create_from_config(
               model_config,
               layer_index,
               export_config,
-              **kwargs,
+              **layer_kwargs,
           )
       )
     return cls(layers)
@@ -960,7 +1119,18 @@ class LiteRTLMCache(cache_base_lib.LiteRTLMCacheMixin):
 def _flatten_kvc_t(
     kvc: LiteRTLMCache,
 ) -> Tuple[
-    List[torch.Tensor], Tuple[List[str], Tuple[int, int, int, int, List[str]]]
+    List[torch.Tensor],
+    Tuple[
+        List[str],
+        Tuple[
+            int,
+            int,
+            int,
+            int,
+            List[str],
+            List[tuple[float, float, int, int] | None],
+        ],
+    ],
 ]:
   """Flattens the cache into a list of tensors."""
   flattened = []
@@ -985,7 +1155,19 @@ def _flatten_kvc_t(
   layer_types = [
       getattr(layer, "layer_type", "full_attention") for layer in kvc.layers
   ]
+  kv_quant_meta: List[tuple[float, float, int, int] | None] = []
   for i, layer in enumerate(kvc.layers):
+    sk = getattr(layer, "kv_scale_k", None)
+    sv = getattr(layer, "kv_scale_v", None)
+    if sk is not None and sv is not None:
+      kv_quant_meta.append((
+          float(sk),
+          float(sv),
+          int(getattr(layer, "kv_k_bits", 8)),
+          int(getattr(layer, "kv_v_bits", 8)),
+      ))
+    else:
+      kv_quant_meta.append(None)
     if layer_types[i] == "conv":
       assert hasattr(layer, "conv_states")
       flattened.append(layer.conv_states)
@@ -1022,22 +1204,31 @@ def _flatten_kvc_t(
       pass
     else:
       raise ValueError(f"Unsupported layer type: {type(layer)}")
-  return flattened, (
-      flat_names,
-      (batch_size, num_layers, k_ts_idx, v_ts_idx, layer_types),
+  meta: Tuple[Any, ...] = (
+      batch_size,
+      num_layers,
+      k_ts_idx,
+      v_ts_idx,
+      layer_types,
   )
+  if any(m is not None for m in kv_quant_meta):
+    meta = (*meta, kv_quant_meta)
+  return flattened, (flat_names, meta)
 
 
 def _unflatten_kvc_t(
     values: List[torch.Tensor],
-    context: Tuple[List[str], Tuple[int, int, int, int, List[str]]],
+    context: Tuple[List[str], Tuple[Any, ...]],
 ) -> LiteRTLMCache:
   """Unflattens the cache from a list of tensors."""
   flat_names = context[0]
-  batch_size, num_layers, k_ts_idx, v_ts_idx, layer_types = context[1]
+  ctx_meta = context[1]
+  batch_size, num_layers, k_ts_idx, v_ts_idx, layer_types = ctx_meta[:5]
+  kv_quant_meta = ctx_meta[5] if len(ctx_meta) > 5 else [None] * num_layers
   layers = []
   for i in range(num_layers):
     layer_type = layer_types[i]
+    qmeta = kv_quant_meta[i]
     if layer_type == "conv":
       c_cache_idx = flat_names.index(f"c_{i}")
       layers.append(
@@ -1069,6 +1260,10 @@ def _unflatten_kvc_t(
               k_ts_idx=k_ts_idx,
               v_ts_idx=v_ts_idx,
               layer_type=layer_types[i],
+              kv_scale_k=qmeta[0] if qmeta is not None else None,
+              kv_scale_v=qmeta[1] if qmeta is not None else None,
+              kv_k_bits=qmeta[2] if qmeta is not None else 8,
+              kv_v_bits=qmeta[3] if qmeta is not None else 8,
           )
       )
     elif layer_type == "hybrid":
@@ -1085,6 +1280,10 @@ def _unflatten_kvc_t(
               batch_size=batch_size,
               k_ts_idx=k_ts_idx,
               v_ts_idx=v_ts_idx,
+              kv_scale_k=qmeta[0] if qmeta is not None else None,
+              kv_scale_v=qmeta[1] if qmeta is not None else None,
+              kv_k_bits=qmeta[2] if qmeta is not None else 8,
+              kv_v_bits=qmeta[3] if qmeta is not None else 8,
           )
       )
     elif layer_type in STATELESS_LAYER_TYPES:
