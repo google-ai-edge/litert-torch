@@ -16,6 +16,7 @@
 
 import dataclasses
 import json
+from pathlib import Path
 from unittest import mock
 
 from absl.testing import absltest
@@ -23,6 +24,7 @@ from absl.testing import parameterized
 from litert_torch.generative.export_hf import export
 from litert_torch.generative.export_hf.core import export_lib
 from litert_torch.generative.export_hf.core import litert_lm_builder
+from litert_torch.generative.export_hf.core import prefill_logits
 from litert_torch.generative.export_hf.model_ext import extension
 
 
@@ -107,6 +109,74 @@ class ExportNpuCompilationPipelineTest(absltest.TestCase):
         model_name="gemma3",
         overwrite=True,
     )
+
+  def test_rewrite_sees_final_static_quantization(self):
+    out = Path(self.create_tempdir().full_path)
+    initial = out / "initial.litertlm"
+    initial.write_bytes(b"initial")
+    self.enter_context(
+        mock.patch.object(
+            export,
+            "run_export_tasks",
+            return_value=export_lib.ExportedModelArtifacts(
+                litert_lm_model_path=str(initial)
+            ),
+        )
+    )
+    self.enter_context(mock.patch.object(export.export_utils, "calib_func"))
+
+    def quantize(**kwargs):
+      Path(kwargs["output_litertlm"]).write_bytes(b"static")
+
+    self.enter_context(
+        mock.patch.object(
+            export.export_utils, "quant_func", side_effect=quantize
+        )
+    )
+    seen = []
+
+    def rewrite(path):
+      seen.append((Path(path), Path(path).read_bytes()))
+
+    self.enter_context(
+        mock.patch.object(
+            prefill_logits, "remove_from_model", side_effect=rewrite
+        )
+    )
+    export.export(
+        model="dummy",
+        output_dir=str(out),
+        calibration_dataset_dir=str(out),
+        use_short_conv_composite=True,
+        bundle_litert_lm=True,
+        quantization_recipe="dynamic_wi8_afp32",
+        static_quantization_recipe="static_recipe",
+    )
+    self.assertEqual(seen, [(out / "model.litertlm", b"static")])
+
+  def test_standalone_asr_owns_its_outputs(self):
+    # ASR stores its encoder/decoder artifact in the same path field.
+    out = self.create_tempdir().full_path
+    self.enter_context(
+        mock.patch.object(
+            export,
+            "run_export_tasks",
+            return_value=export_lib.ExportedModelArtifacts(
+                prefill_decode_model_path="asr_model.tflite"
+            ),
+        )
+    )
+    rewrite = self.enter_context(
+        mock.patch.object(prefill_logits, "remove_from_model")
+    )
+    export.export(
+        model="dummy",
+        output_dir=out,
+        task=export.ExportTask.AUTOMATIC_SPEECH_RECOGNITION,
+        bundle_litert_lm=False,
+        use_short_conv_composite=True,
+    )
+    rewrite.assert_not_called()
 
   def test_npu_compilation_pipeline_early_validation(self):
     with self.assertRaisesRegex(ValueError, "static quantization was disabled"):
