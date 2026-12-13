@@ -461,13 +461,27 @@ def _annotate_conv_bn_relu(
   return _do_annotate_conv_bn(gm, quantization_config, filter_fn, has_relu=True)
 
 
+
+class _PatternFunctionWrapper(torch.nn.Module):
+  """ Wrap pattern functions as torch.nn.Modules as required by
+      @c torch.nn.Module
+  """
+  def __init__(self, conv_bn_func : Callable):
+    super().__init__()
+    self.conv_bn_func = conv_bn_func
+
+  def forward(self, *args, **kwargs):
+      return self.conv_bn_func(*args,**kwargs)
+
+
 def _do_annotate_conv_bn(
     gm: torch.fx.GraphModule,
     quantization_config: Optional[QuantizationConfig],
     filter_fn: Optional[Callable[[Node], bool]],
     has_relu: bool,
 ) -> List[List[Node]]:
-  """Given a function that takes in a `conv_fn` and returns a conv-bn[-relu] pattern,
+  """Given a function that takes in a `conv_fn` and returns a conv-bn[-relu] pattern
+  module.
 
   return a list of annotated partitions.
 
@@ -491,7 +505,8 @@ def _do_annotate_conv_bn(
           "output": output,
       }
 
-    return _conv_bn
+    return _PatternFunctionWrapper(_conv_bn)
+
 
   # Needed for matching, otherwise the matches gets filtered out due to unused
   # nodes returned by batch norm
