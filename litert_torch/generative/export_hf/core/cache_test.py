@@ -855,6 +855,131 @@ class CacheTest(googletest.TestCase):
           MockConfigWithoutMamba2Fields(), export_config
       )
 
+  def test_per_layer_mixed_kv_quant_config(self):
+    """Per-layer KV scales, mixed INT8/INT4 bit widths, and cache dtypes."""
+
+    class MockMixedQuantConfig:
+
+      def __init__(self):
+        self.num_hidden_layers = 4
+        self.num_key_value_heads = 2
+        self.num_global_key_value_heads = 4
+        self.global_head_dim = 64
+        self.head_dim = 32
+        self.hidden_size = 128
+        self.num_attention_heads = 4
+        self.layer_types = [
+            "sliding_attention",
+            "full_attention",
+            "sliding_attention",
+            "full_attention",
+        ]
+
+    model_config = MockMixedQuantConfig()
+    export_config = cache_lib.ExportableModuleConfig(
+        model="dummy_model",
+        cache_length=64,
+        batch_size=1,
+        k_ts_idx=2,
+        v_ts_idx=3,
+    )
+
+    # Mapping: layer 0 = INT8 local, layer 1 = INT4 global, layer 2 = INT8
+    # local (2-tuple default 8-bit), layer 3 = unquantized float.
+    quant_map = {
+        0: (0.05, 0.06, 8, 8),
+        1: (0.20, 0.25, 4, 4),
+        2: (0.07, 0.08),
+    }
+    kv_cache = cache_lib.LiteRTLMCache.create_from_config(
+        model_config, export_config, kv_cache_quant_config=quant_map
+    )
+    self.assertLen(kv_cache.layers, 4)
+
+    self.assertEqual(kv_cache.layers[0].keys.dtype, torch.int8)
+    self.assertEqual(kv_cache.layers[0].values.dtype, torch.int8)
+    self.assertAlmostEqual(kv_cache.layers[0].kv_scale_k, 0.05)
+    self.assertAlmostEqual(kv_cache.layers[0].kv_scale_v, 0.06)
+    self.assertEqual(kv_cache.layers[0].kv_k_bits, 8)
+    self.assertEqual(kv_cache.layers[0].kv_v_bits, 8)
+
+    self.assertEqual(kv_cache.layers[1].keys.dtype, torch.int8)
+    self.assertEqual(kv_cache.layers[1].values.dtype, torch.int8)
+    self.assertAlmostEqual(kv_cache.layers[1].kv_scale_k, 0.20)
+    self.assertAlmostEqual(kv_cache.layers[1].kv_scale_v, 0.25)
+    self.assertEqual(kv_cache.layers[1].kv_k_bits, 4)
+    self.assertEqual(kv_cache.layers[1].kv_v_bits, 4)
+
+    self.assertEqual(kv_cache.layers[2].keys.dtype, torch.int8)
+    self.assertAlmostEqual(kv_cache.layers[2].kv_scale_k, 0.07)
+    self.assertEqual(kv_cache.layers[2].kv_k_bits, 8)
+
+    self.assertEqual(kv_cache.layers[3].keys.dtype, torch.float32)
+    self.assertIsNone(kv_cache.layers[3].kv_scale_k)
+    self.assertIsNone(kv_cache.layers[3].kv_scale_v)
+
+    # Pytree flatten/unflatten preserves per-layer scales and bit widths.
+    flat, spec = torch.utils._pytree.tree_flatten(kv_cache)
+    rebuilt = torch.utils._pytree.tree_unflatten(flat, spec)
+    self.assertAlmostEqual(rebuilt.layers[0].kv_scale_k, 0.05)
+    self.assertEqual(rebuilt.layers[0].kv_k_bits, 8)
+    self.assertAlmostEqual(rebuilt.layers[1].kv_scale_v, 0.25)
+    self.assertEqual(rebuilt.layers[1].kv_v_bits, 4)
+    self.assertIsNone(rebuilt.layers[3].kv_scale_k)
+
+    # Sequence form for individual kwargs + per-layer explicit cache dtype.
+    kv_cache_seq = cache_lib.LiteRTLMCache.create_from_config(
+        model_config,
+        export_config,
+        kv_scale_k=[0.05, 0.20, None, None],
+        kv_scale_v=[0.06, 0.25, None, None],
+        kv_k_bits=[8, 4, 8, 8],
+        kv_v_bits=[8, 4, 8, 8],
+        kv_cache_dtype=[torch.int8, torch.int8, torch.float16, torch.float32],
+    )
+    self.assertEqual(kv_cache_seq.layers[0].keys.dtype, torch.int8)
+    self.assertEqual(kv_cache_seq.layers[1].kv_k_bits, 4)
+    self.assertEqual(kv_cache_seq.layers[2].keys.dtype, torch.float16)
+    self.assertEqual(kv_cache_seq.layers[3].keys.dtype, torch.float32)
+
+    # `.to(torch.float16)` must preserve integer dtype on quantized layers
+    # while still casting unquantized float layers.
+    kv_cache.layers[0].to(torch.float16)
+    kv_cache.layers[3].to(torch.float16)
+    self.assertEqual(kv_cache.layers[0].keys.dtype, torch.int8)
+    self.assertEqual(kv_cache.layers[0].values.dtype, torch.int8)
+    self.assertEqual(kv_cache.layers[3].keys.dtype, torch.float16)
+    self.assertEqual(kv_cache.layers[3].values.dtype, torch.float16)
+
+    # Hybrid layers also resolve per-layer KV quantization while keeping
+    # `conv_states` in the default float cache dtype.
+    class MockHybridQuantConfig:
+
+      def __init__(self):
+        self.num_hidden_layers = 1
+        self.layer_types = ["hybrid"]
+        self.hidden_size = 64
+        self.num_attention_heads = 4
+        self.num_key_value_heads = 2
+        self.head_dim = 8
+        self.mamba_num_heads = 4
+        self.mamba_head_dim = 8
+        self.ssm_state_size = 16
+        self.n_groups = 1
+        self.conv_kernel = 4
+
+    hybrid_cache = cache_lib.LiteRTLMCache.create_from_config(
+        MockHybridQuantConfig(),
+        export_config,
+        kv_cache_quant_config={0: (0.05, 0.06, 8, 8)},
+    )
+    hybrid_layer = hybrid_cache.layers[0]
+    self.assertEqual(hybrid_layer.keys.dtype, torch.int8)
+    self.assertEqual(hybrid_layer.values.dtype, torch.int8)
+    self.assertEqual(hybrid_layer.conv_states.dtype, torch.float32)
+    self.assertAlmostEqual(hybrid_layer.kv_scale_k, 0.05)
+    self.assertAlmostEqual(hybrid_layer.kv_scale_v, 0.06)
+
 
 if __name__ == "__main__":
   googletest.main()

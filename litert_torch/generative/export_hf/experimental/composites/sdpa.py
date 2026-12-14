@@ -233,8 +233,13 @@ def ring_buffer_sdpa(
 
   gt = query.shape[2]
   is_split = layer.is_sliding and (seq_len > 1)
+  kv_scale_k = getattr(layer, "kv_scale_k", None)
+  kv_scale_v = getattr(layer, "kv_scale_v", None)
+  kv_k_bits = int(getattr(layer, "kv_k_bits", 8))
+  kv_v_bits = int(getattr(layer, "kv_v_bits", 8))
+  has_kv_quant = kv_scale_k is not None and kv_scale_v is not None
 
-  if is_split and use_fused_sdpa_cache_update:
+  if is_split and use_fused_sdpa_cache_update and not has_kv_quant:
     # Decode (T=1) keeps write-then-attend: the slot it overwrites holds a
     # token outside the window, so only prefill needs the fused op.
     assert (
@@ -260,8 +265,18 @@ def ring_buffer_sdpa(
     return encoded
 
   if is_split:
+    key_past_for_bmm = (
+        gpu_cache_update.dequantize_kv(key_past, kv_scale_k, kv_k_bits)
+        if has_kv_quant
+        else key_past
+    )
+    value_past_for_bmm = (
+        gpu_cache_update.dequantize_kv(value_past, kv_scale_v, kv_v_bits)
+        if has_kv_quant
+        else value_past
+    )
     # 1. BMM with old cache (uses runtime_bmm)
-    logits_past = bmm_fn_k(query, key_past)
+    logits_past = bmm_fn_k(query, key_past_for_bmm)
 
     # 2. BMM with new tokens (regular BMM using full key_states)
     if k_ts_idx == 3:
@@ -313,7 +328,7 @@ def ring_buffer_sdpa(
 
     # 3. V Matmuls
     # encoded_past uses old cache 'value_past' and runtime_bmm
-    encoded_past = bmm_fn_v(probs_past, value_past)
+    encoded_past = bmm_fn_v(probs_past, value_past_for_bmm)
     # encoded_current uses full new 'value_states'.
     if v_ts_idx == 3:
       bmm_fn_v_regular = bmm_lib.bmm_4d
@@ -347,6 +362,10 @@ def ring_buffer_sdpa(
           head_size=v_head_size,
           is_ring_buffer=layer.is_sliding,
           write_single_token_in_place=use_fused_sdpa_cache_update,
+          scale_k=getattr(layer, "kv_scale_k", None),
+          scale_v=getattr(layer, "kv_scale_v", None),
+          k_bits=int(getattr(layer, "kv_k_bits", 8)),
+          v_bits=int(getattr(layer, "kv_v_bits", 8)),
       )
       _commit_cache_update(
           past_key_value,
@@ -374,6 +393,10 @@ def ring_buffer_sdpa(
           head_size=v_head_size,
           is_ring_buffer=layer.is_sliding,
           write_single_token_in_place=use_fused_sdpa_cache_update,
+          scale_k=getattr(layer, "kv_scale_k", None),
+          scale_v=getattr(layer, "kv_scale_v", None),
+          k_bits=int(getattr(layer, "kv_k_bits", 8)),
+          v_bits=int(getattr(layer, "kv_v_bits", 8)),
       )
       _commit_cache_update(
           past_key_value,
@@ -401,6 +424,14 @@ def ring_buffer_sdpa(
           # can drop the boolean mask input.
           "is_causal": True,
       }
+      if has_kv_quant:
+        sdpa_attrs["scale_k"] = float(kv_scale_k)
+        sdpa_attrs["scale_v"] = float(kv_scale_v)
+        # Annotate before `mark_inputs` so raw `i8` graph inputs (e.g., when
+        # `skip_cache_update` is true) get quantized types on the outer
+        # boundary before `LowerQuantAnnotationsPass`.
+        new_k = gpu_cache_update.annotate_kv(new_k, kv_scale_k, kv_k_bits)
+        new_v = gpu_cache_update.annotate_kv(new_v, kv_scale_v, kv_v_bits)
       if softcap is not None:
         sdpa_attrs["softcap"] = softcap
       sdpa_builder = composite.StableHLOCompositeBuilder(
@@ -409,12 +440,18 @@ def ring_buffer_sdpa(
       query, new_k, new_v, mask, param_for_bmm = sdpa_builder.mark_inputs(
           query, new_k, new_v, mask, param_for_bmm
       )
+      if has_kv_quant:
+        new_k = gpu_cache_update.dequantize_kv(new_k, kv_scale_k, kv_k_bits)
+        new_v = gpu_cache_update.dequantize_kv(new_v, kv_scale_v, kv_v_bits)
       g = q_n // bk_size
       if g != 1:
         query = query.reshape(1, q_b * bk_size, g * q_seq_len, q_h)
         mask = _broadcast_mask_to_packed_query(mask, g, param_for_bmm)
     else:
       sdpa_builder = None
+      if has_kv_quant:
+        new_k = gpu_cache_update.dequantize_kv(new_k, kv_scale_k, kv_k_bits)
+        new_v = gpu_cache_update.dequantize_kv(new_v, kv_scale_v, kv_v_bits)
       g = gt // mask.size(2)
       if g != 1:
         mask = torch.cat([mask] * g, dim=-2)
@@ -655,12 +692,20 @@ def scaled_dot_product_attention_transposed(
     mask: torch.Tensor = mask == 0
   mask = _broadcast_mask_to_packed_query(mask, g, param_tensor)
 
-  attrs = {}
-  attrs.update({
+  kv_scale_k = getattr(layer, "kv_scale_k", None) if layer is not None else None
+  kv_scale_v = getattr(layer, "kv_scale_v", None) if layer is not None else None
+  kv_k_bits = int(getattr(layer, "kv_k_bits", 8)) if layer is not None else 8
+  kv_v_bits = int(getattr(layer, "kv_v_bits", 8)) if layer is not None else 8
+  has_kv_quant = kv_scale_k is not None and kv_scale_v is not None
+
+  attrs: dict[str, Any] = {
       "k_ts_idx": k_ts_idx,
       "v_ts_idx": v_ts_idx,
       "is_causal": bool(is_causal),
-  })
+  }
+  if has_kv_quant:
+    attrs["scale_k"] = float(kv_scale_k)
+    attrs["scale_v"] = float(kv_scale_v)
   if param_tensor is not None:
     attrs["from_cache_update"] = True
     if is_decode_composite and not is_sliding:
@@ -670,14 +715,29 @@ def scaled_dot_product_attention_transposed(
   if softcap is not None:
     attrs["softcap"] = softcap
   if use_sdpa_composite:
+    if has_kv_quant:
+      key_past = gpu_cache_update.annotate_kv(key_past, kv_scale_k, kv_k_bits)
+      value_past = gpu_cache_update.annotate_kv(
+          value_past, kv_scale_v, kv_v_bits
+      )
     sdpa_builder = composite.StableHLOCompositeBuilder(
         name="odml.sdpa_transposed", attr=attrs
     )
     query, key_past, value_past, mask, param_tensor = sdpa_builder.mark_inputs(
         query, key_past, value_past, mask, param_tensor
     )
+    if has_kv_quant:
+      key_past = gpu_cache_update.dequantize_kv(key_past, kv_scale_k, kv_k_bits)
+      value_past = gpu_cache_update.dequantize_kv(
+          value_past, kv_scale_v, kv_v_bits
+      )
   else:
     sdpa_builder = None
+    if has_kv_quant:
+      key_past = gpu_cache_update.dequantize_kv(key_past, kv_scale_k, kv_k_bits)
+      value_past = gpu_cache_update.dequantize_kv(
+          value_past, kv_scale_v, kv_v_bits
+      )
 
   # GQA inside the composite region: packing here is invisible to the fused
   # kernel (the whole region is replaced) but removes the KV cache broadcast
@@ -702,7 +762,7 @@ def scaled_dot_product_attention_transposed(
         use_composite=not use_sdpa_composite,
     )
   elif k_ts_idx == 2:
-    bmm_fn = bmm_lib.bmm_4d
+    bmm_fn = lambda x, y: bmm_lib.bmm_4d(x, y.to(x.dtype))
   else:
     assert k_ts_idx == 3, "k_ts_idx must be 2 or 3."
     # The KV cache may be in a different dtype than activations (e.g. bf16
@@ -732,7 +792,7 @@ def scaled_dot_product_attention_transposed(
   probs = F.softmax(padded_logits, dim=-1)
   if builder is not None:
     probs = builder.mark_outputs(probs)
-  probs = probs.type_as(key_past)
+  probs = probs.type_as(query)
   if param_tensor is not None:
     # Do not create nested odml.runtime_bmm composites inside odml.sdpa_transposed.
     # When use_sdpa_composite is False, enable composite on the individual BMMs instead.
@@ -741,7 +801,7 @@ def scaled_dot_product_attention_transposed(
         use_composite=not use_sdpa_composite,
     )
   elif v_ts_idx == 3:
-    bmm_fn = bmm_lib.bmm_4d
+    bmm_fn = lambda x, y: bmm_lib.bmm_4d(x, y.to(x.dtype))
   else:
     assert v_ts_idx == 2, "v_ts_idx must be 2 or 3."
     bmm_fn = lambda x, y: torch.einsum("abts,absh->abth", x, y.to(x.dtype))

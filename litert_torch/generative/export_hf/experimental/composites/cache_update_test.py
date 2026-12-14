@@ -439,6 +439,54 @@ class CacheUpdateTest(parameterized.TestCase):
     for name, value in expected.items():
       self.assertIn(f"('{name}', {value})", marks)
 
+  @parameterized.named_parameters(
+      ("global_omits_ring_attr", False),
+      ("ring_emits_ring_attr", True),
+  )
+  def test_export_emits_is_ring_buffer_only_when_true(self, is_ring_buffer):
+    class UpdateModule(torch.nn.Module):
+
+      def forward(self, kp, vp, param, ck, cv, ik, iv):
+        return cache_update.cache_update(
+            key_proj=kp,
+            value_proj=vp,
+            runtime_param_tensor=param,
+            cache_k=ck,
+            cache_v=cv,
+            indices_k=ik,
+            indices_v=iv,
+            kv_heads=2,
+            kv_batch_size=1,
+            cache_len=8,
+            head_size=16,
+            is_ring_buffer=is_ring_buffer,
+        )
+
+    exported = torch.export.export(
+        UpdateModule(),
+        (
+            torch.randn((1, 2, 3, 16)),
+            torch.randn((1, 2, 3, 16)),
+            torch.zeros((1, 1, 1, 7), dtype=torch.int32),
+            torch.randn((1, 2, 8, 16)),
+            torch.randn((1, 2, 16, 8)),
+            torch.zeros(4, dtype=torch.int32),
+            torch.zeros(4, dtype=torch.int32),
+        ),
+    )
+    marks = "".join(
+        str(n.args) + str(n.kwargs)
+        for n in exported.graph.nodes
+        if n.op == "call_function"
+        and "mark_tensor" in str(n.target)
+        and "odml.cache_update" in (str(n.args) + str(n.kwargs))
+    )
+    self.assertNotEmpty(marks)
+    if is_ring_buffer:
+      self.assertIn("('is_ring_buffer', True)", marks)
+    else:
+      self.assertNotIn("is_ring_buffer", marks)
+
   @parameterized.product(
       offset=[0, 3, 7, 8, 13],
       v_update_ts_idx=[2, 3],
