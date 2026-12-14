@@ -68,7 +68,12 @@ python3 -m litert_torch.generative.export_hf.experimental.calib.merge_calibratio
 Statically quantizes both the main and auxiliary models. This script natively supports high-precision configurations:
 *   `--a16w8`: Use `True` for 16-bit activation quantization, `False` for standard 8-bit activations.
 *   `--align_kv_cache`: Align Key-Value cache parameters across main and auxiliary subgraphs.
-*   `--allow_float_operations`: Protects RMS Norm, residual additions, and skip scales in Float32 to maintain generation quality.
+*   `--allow_float_operations` (alias for
+    `--use_float_input_output_normalizer`): Protects RMS Norm, residual
+    additions, and skip scales in Float32 to maintain generation quality.
+    Defaults to `True` on the CLI, whereas the `quantize()` Python API and
+    `NpuPipelineConfig` default to `False` unless enabled by a vendor config
+    (e.g. MediaTek sets `True`, Qualcomm sets `False`).
 *   `--skip_mlir_passes`: Use `True` to skip post-quantization MLIR graph surgery passes (required for some models like Kanana).
 *   `--calibration_range_scale`: Scale factor (e.g. `1.15`) applied to the calibration min/max ranges before quantization to prevent clipping.
 

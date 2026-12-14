@@ -111,7 +111,28 @@ _USE_FLOAT_INPUT_OUTPUT_NORMALIZER = _define_flag(
     'use_float_input_output_normalizer',
     True,
     'Whether to keep normalizer layers (e.g. RMS Norm, residual ADD) in float'
-    ' in the quantized model.',
+    ' in the quantized model. Defaults to True on the CLI (quantize() and'
+    ' NpuPipelineConfig default to False unless set by a vendor config).',
+)
+# Alias writes through to _USE_FLOAT_INPUT_OUTPUT_NORMALIZER.
+_define_flag(
+    flags.DEFINE_alias,
+    'allow_float_operations',
+    'use_float_input_output_normalizer',
+)
+_A16W8 = _define_flag(
+    flags.DEFINE_bool,
+    'a16w8',
+    True,
+    'Whether to use 16-bit activations (True) or 8-bit activations (False) for'
+    ' the quantization recipe.',
+)
+_ALIGN_KV_CACHE = _define_flag(
+    flags.DEFINE_bool,
+    'align_kv_cache',
+    True,
+    'Whether to align KV cache quantization parameters across subgraphs and'
+    ' models.',
 )
 _DEFAULT_SKIP_MLIR_PASSES = True
 _DEFAULT_KV_CACHE_K_PATTERN = ['kv_cache_k_{}', 'kv_slice_k_{}']
@@ -264,6 +285,8 @@ def quantize(
     kv_cache_k_name_pattern: list[str] | None = None,
     kv_cache_v_name_pattern: list[str] | None = None,
     overwrite: bool = True,
+    a16w8: bool = True,
+    align_kv_cache: bool = True,
 ) -> None:
   """Applies static range quantization to TFLite / LiteRT-LM models."""
   if (
@@ -354,17 +377,18 @@ def quantize(
       aux_calibration_result=aux_calibration_result,
   )
 
-  print('--- Aligning KV cache parameters across models...')
-  quant_utils.align_kv_cache_params(
-      calibration_results=calibration_result,
-      model_path=model_path,
-      kv_cache_k_patterns=kv_cache_k_name_pattern
-      or _DEFAULT_KV_CACHE_K_PATTERN,
-      kv_cache_v_patterns=kv_cache_v_name_pattern
-      or _DEFAULT_KV_CACHE_V_PATTERN,
-      aux_calibration_results=aux_calibration_result,
-      aux_model_path=aux_model_path,
-  )
+  if align_kv_cache:
+    print('--- Aligning KV cache parameters across models...')
+    quant_utils.align_kv_cache_params(
+        calibration_results=calibration_result,
+        model_path=model_path,
+        kv_cache_k_patterns=kv_cache_k_name_pattern
+        or _DEFAULT_KV_CACHE_K_PATTERN,
+        kv_cache_v_patterns=kv_cache_v_name_pattern
+        or _DEFAULT_KV_CACHE_V_PATTERN,
+        aux_calibration_results=aux_calibration_result,
+        aux_model_path=aux_model_path,
+    )
 
   print(f'--- Initializing Quantizer for model: {model_path} ...')
   q_main = quantizer.Quantizer(model_path)
@@ -374,7 +398,7 @@ def quantize(
     q_main = quant_utils.add_main_model_quant_recipe(
         q_main,
         allow_float_operations=use_float_input_output_normalizer,
-        a16w8=True,
+        a16w8=a16w8,
     )
 
   print('--- Running main model quantization...')
@@ -412,16 +436,20 @@ def quantize(
           calibration_func=naive_min_max_quantize.min_max_calibrate,
           materialize_func=quant_utils.get_custom_materialize_input(''),
       )
-      # Quantize graph outputs, KV cache updates, and inputs to 16-bit
-      for op in [
-          qtyping.TFLOperationName.OUTPUT,
-          qtyping.TFLOperationName.DYNAMIC_UPDATE_SLICE,
-          qtyping.TFLOperationName.INPUT,
-      ]:
+      aux_activation_num_bits = 16 if a16w8 else 8
+      aux_ops = [qtyping.TFLOperationName.OUTPUT]
+      if align_kv_cache:
+        aux_ops.extend([
+            qtyping.TFLOperationName.DYNAMIC_UPDATE_SLICE,
+            qtyping.TFLOperationName.INPUT,
+        ])
+      # Quantize aux graph outputs (and KV cache updates/inputs when aligned)
+      # to match the main model activation bit width.
+      for op in aux_ops:
         q_aux.add_static_config(
             regex='.*',
             operation_name=op,
-            activation_num_bits=16,
+            activation_num_bits=aux_activation_num_bits,
             weight_num_bits=8,
         )
 
@@ -484,6 +512,8 @@ def main(argv: Sequence[str]) -> None:
       calibration_range_scale=_CALIBRATION_RANGE_SCALE.value,
       kv_cache_k_name_pattern=_KV_CACHE_K_NAME_PATTERN.value,
       kv_cache_v_name_pattern=_KV_CACHE_V_NAME_PATTERN.value,
+      a16w8=_A16W8.value,
+      align_kv_cache=_ALIGN_KV_CACHE.value,
   )
 
 

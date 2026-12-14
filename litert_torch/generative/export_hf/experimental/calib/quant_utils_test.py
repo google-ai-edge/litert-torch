@@ -18,7 +18,9 @@ import json
 import os
 from unittest import mock
 
+from absl import flags
 from absl.testing import absltest
+from absl.testing import flagsaver
 from litert_torch.generative.export_hf.experimental.calib import quant_utils
 from litert_torch.generative.export_hf.experimental.calib import quantize as quantize_lib
 from litert_torch.generative.export_hf.experimental.calib import tokenizer as tokenizer_lib
@@ -346,6 +348,100 @@ class QuantUtilsChatTemplateTest(absltest.TestCase):
         activation_num_bits=16,
         weight_num_bits=8,
     )
+
+  def test_quantize_forwards_a16w8_and_align_kv_cache(self):
+    tmpdir = self.create_tempdir().full_path
+    out_path = os.path.join(tmpdir, "out.tflite")
+    aux_out_path = os.path.join(tmpdir, "aux_out.tflite")
+    for a16w8, align_kv_cache in (
+        (False, False),
+        (False, True),
+        (True, True),
+    ):
+      with self.subTest(a16w8=a16w8, align_kv_cache=align_kv_cache):
+        mock_q_main = mock.MagicMock()
+        mock_q_aux = mock.MagicMock()
+        with (
+            mock.patch.object(
+                quantize_lib.algorithm_manager, "register_quantized_op"
+            ),
+            mock.patch.object(
+                quantize_lib.calibration_utils,
+                "load_calibration_results",
+                side_effect=[({"k": {}}, None), ({"aux_k": {}}, None)],
+            ),
+            mock.patch.object(
+                quant_utils, "align_kv_cache_params"
+            ) as mock_align_kv,
+            mock.patch.object(
+                quant_utils,
+                "add_main_model_quant_recipe",
+                return_value=mock_q_main,
+            ) as mock_add_recipe,
+            mock.patch.object(
+                quantize_lib.quantizer,
+                "Quantizer",
+                side_effect=[mock_q_main, mock_q_aux],
+            ),
+        ):
+          quantize_lib.quantize(
+              model_path="model.tflite",
+              calibration_path="calib.json",
+              output_path=out_path,
+              aux_model_path="aux.tflite",
+              aux_calibration_path="aux_calib.json",
+              aux_output_path=aux_out_path,
+              a16w8=a16w8,
+              align_kv_cache=align_kv_cache,
+          )
+        if align_kv_cache:
+          mock_align_kv.assert_called_once()
+        else:
+          mock_align_kv.assert_not_called()
+        mock_add_recipe.assert_called_once_with(
+            mock_q_main, allow_float_operations=False, a16w8=a16w8
+        )
+        expected_bits = 16 if a16w8 else 8
+        expected_ops = [qtyping.TFLOperationName.OUTPUT]
+        if align_kv_cache:
+          expected_ops.extend([
+              qtyping.TFLOperationName.DYNAMIC_UPDATE_SLICE,
+              qtyping.TFLOperationName.INPUT,
+          ])
+        self.assertEqual(
+            mock_q_aux.add_static_config.call_args_list,
+            [
+                mock.call(
+                    regex=".*",
+                    operation_name=op,
+                    activation_num_bits=expected_bits,
+                    weight_num_bits=8,
+                )
+                for op in expected_ops
+            ],
+        )
+
+  def test_quantize_cli_flags_and_alias(self):
+    self.assertIn("a16w8", flags.FLAGS)
+    self.assertIn("align_kv_cache", flags.FLAGS)
+    self.assertIn("allow_float_operations", flags.FLAGS)
+    self.assertTrue(flags.FLAGS["a16w8"].value)
+    self.assertTrue(flags.FLAGS["align_kv_cache"].value)
+    with flagsaver.flagsaver(
+        model_path="model.tflite",
+        calibration_path="calib.json",
+        a16w8=False,
+        align_kv_cache=False,
+        allow_float_operations=False,
+    ):
+      self.assertFalse(flags.FLAGS["use_float_input_output_normalizer"].value)
+      with mock.patch.object(quantize_lib, "quantize") as mock_quantize:
+        quantize_lib.main(["quantize"])
+      mock_quantize.assert_called_once()
+      kwargs = mock_quantize.call_args.kwargs
+      self.assertFalse(kwargs["a16w8"])
+      self.assertFalse(kwargs["align_kv_cache"])
+      self.assertFalse(kwargs["use_float_input_output_normalizer"])
 
 
 if __name__ == "__main__":

@@ -188,6 +188,84 @@ class StagesTest(absltest.TestCase):
     self.assertEqual(cfg.soc_model, "SM8750")
     self.assertEqual(cfg.weight_quantization_recipe, "dynamic_wi8_afp32")
     self.assertEqual(cfg.quantization_recipe, "dynamic_wi8_afp32")
+    self.assertTrue(cfg.a16w8)
+
+  def test_vendor_float_ops_and_a16w8_binding(self):
+    mtk_cfg = config_manager.build_pipeline_config(
+        model_id="google/gemma-3-270m-it",
+        target_vendor="mediatek",
+        target_soc="mt6993",
+    )
+    self.assertTrue(mtk_cfg.use_float_input_output_normalizer)
+    self.assertTrue(mtk_cfg.a16w8)
+    bound_mtk = stages._bind_cfg(mtk_cfg, stages.quant_func, {})
+    self.assertTrue(bound_mtk["use_float_input_output_normalizer"])
+    self.assertTrue(bound_mtk["a16w8"])
+
+    mtk_override = config_manager.build_pipeline_config(
+        model_id="google/gemma-3-270m-it",
+        target_vendor="mediatek",
+        target_soc="mt6993",
+        use_float_input_output_normalizer=False,
+        a16w8=False,
+    )
+    self.assertFalse(mtk_override.use_float_input_output_normalizer)
+    self.assertFalse(mtk_override.a16w8)
+    bound_override = stages._bind_cfg(mtk_override, stages.quant_func, {})
+    self.assertFalse(bound_override["use_float_input_output_normalizer"])
+    self.assertFalse(bound_override["a16w8"])
+
+    reloaded = config_manager.NpuPipelineConfig.from_json(
+        mtk_override.to_json()
+    )
+    self.assertFalse(reloaded.a16w8)
+    self.assertFalse(reloaded.use_float_input_output_normalizer)
+
+  def test_from_dict_maps_allow_float_operations(self):
+    cfg = config_manager.NpuPipelineConfig.from_dict({
+        "model_id": "m",
+        "backend": "mediatek",
+        "soc_model": "mt6993",
+        "allow_float_operations": True,
+        "a16w8": False,
+    })
+    self.assertTrue(cfg.use_float_input_output_normalizer)
+    self.assertFalse(cfg.a16w8)
+    self.assertFalse(hasattr(cfg, "allow_float_operations"))
+
+    cfg_explicit = config_manager.NpuPipelineConfig.from_dict({
+        "model_id": "m",
+        "backend": "mediatek",
+        "soc_model": "mt6993",
+        "allow_float_operations": True,
+        "use_float_input_output_normalizer": False,
+    })
+    self.assertFalse(cfg_explicit.use_float_input_output_normalizer)
+
+    cfg_none = config_manager.NpuPipelineConfig.from_dict({
+        "model_id": "m",
+        "backend": "qualcomm",
+        "soc_model": "sm8850",
+        "allow_float_operations": None,
+    })
+    self.assertFalse(cfg_none.use_float_input_output_normalizer)
+
+  def test_build_pipeline_config_allow_float_operations_user_override(self):
+    mtk_disabled = config_manager.build_pipeline_config(
+        model_id="google/gemma-3-270m-it",
+        target_vendor="mediatek",
+        target_soc="mt6993",
+        allow_float_operations=False,
+    )
+    self.assertFalse(mtk_disabled.use_float_input_output_normalizer)
+
+    qcom_enabled = config_manager.build_pipeline_config(
+        model_id="google/gemma-3-270m-it",
+        target_vendor="qualcomm",
+        target_soc="sm8850",
+        allow_float_operations=True,
+    )
+    self.assertTrue(qcom_enabled.use_float_input_output_normalizer)
 
 
 if __name__ == "__main__":

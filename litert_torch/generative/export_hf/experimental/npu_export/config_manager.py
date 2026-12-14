@@ -56,6 +56,7 @@ class NpuPipelineConfig:
   ema_smoothing_factor: float = 0.1
 
   # Stage 3 Static Range Quantization Defaults
+  a16w8: bool = True
   calibration_range_scale: float = 1.0
 
   # NPU Executor Metadata settings
@@ -111,17 +112,12 @@ class NpuPipelineConfig:
   @classmethod
   def from_dict(cls, data: dict[str, Any]) -> "NpuPipelineConfig":
     """Reconstructs NpuPipelineConfig from a dictionary, attaching extra attributes dynamically."""
-    data = dict(data)
-    if (
-        "quantization_recipe" in data
-        and "weight_quantization_recipe" not in data
-    ):
-      data["weight_quantization_recipe"] = data.pop("quantization_recipe")
+    data = _normalize_config_aliases(data)
     valid_fields = {f.name for f in dataclasses.fields(cls)}
     clean_kwargs = {k: v for k, v in data.items() if k in valid_fields}
     cfg = cls(**clean_kwargs)
     for k, v in data.items():
-      if k not in valid_fields and not k.startswith("_") and k != "a16w8":
+      if k not in valid_fields and not k.startswith("_"):
         setattr(cfg, k, v)
     return cfg
 
@@ -145,6 +141,23 @@ class NpuPipelineConfig:
     """Loads a serialized JSON configuration snapshot directly from filepath."""
     with _open(filepath, "r") as f:
       return cls.from_json(f.read())
+
+
+def _normalize_config_aliases(mapping: dict[str, Any]) -> dict[str, Any]:
+  """Normalizes legacy/alias config keys into their canonical field names."""
+  data = dict(mapping)
+  if "quantization_recipe" in data:
+    recipe = data.pop("quantization_recipe")
+    if recipe is not None and "weight_quantization_recipe" not in data:
+      data["weight_quantization_recipe"] = recipe
+  if "allow_float_operations" in data:
+    allow_float = data.pop("allow_float_operations")
+    if (
+        allow_float is not None
+        and "use_float_input_output_normalizer" not in data
+    ):
+      data["use_float_input_output_normalizer"] = allow_float
+  return data
 
 
 def build_pipeline_config(
@@ -186,11 +199,15 @@ def build_pipeline_config(
   }
 
   # 1. Vendor Level
-  vendor_def = vendor_configs.VENDOR_CONFIGS.get(clean_vendor, {})
+  vendor_def = _normalize_config_aliases(
+      vendor_configs.VENDOR_CONFIGS.get(clean_vendor, {})
+  )
   merged.update(vendor_def)
 
   # 2. Per-SoC Overrides (if present in sparse SOC_CONFIGS map)
-  soc_def = vendor_configs.SOC_CONFIGS.get(clean_soc, {})
+  soc_def = _normalize_config_aliases(
+      vendor_configs.SOC_CONFIGS.get(clean_soc, {})
+  )
   merged.update(soc_def)
 
   # Explicitly bind validated vendor and SoC
@@ -204,21 +221,16 @@ def build_pipeline_config(
     merged["cache_length"] = cache_length
   if max_calibration_decode_steps is not None:
     merged["max_calibration_decode_steps"] = max_calibration_decode_steps
-  for k, v in user_overrides.items():
-    if v is not None:
-      merged[k] = v
-
-  if (
-      "quantization_recipe" in merged
-      and "weight_quantization_recipe" not in merged
-  ):
-    merged["weight_quantization_recipe"] = merged.pop("quantization_recipe")
+  normalized_overrides = _normalize_config_aliases(
+      {k: v for k, v in user_overrides.items() if v is not None}
+  )
+  merged.update(normalized_overrides)
 
   valid_fields = {f.name for f in dataclasses.fields(NpuPipelineConfig)}
   clean_kwargs = {k: v for k, v in merged.items() if k in valid_fields}
 
   cfg = NpuPipelineConfig(**clean_kwargs)
   for k, v in merged.items():
-    if k not in valid_fields and v is not None and k != "a16w8":
+    if k not in valid_fields and v is not None:
       setattr(cfg, k, v)
   return cfg
