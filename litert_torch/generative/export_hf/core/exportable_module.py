@@ -250,10 +250,7 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
                 " to the sliding window size."
             )
             is_decode = input_pos.shape[0] == 1
-            if (
-                kwargs.get("apply_gpu_composites", False)
-                and is_decode
-            ):
+            if kwargs.get("apply_gpu_composites", False) and is_decode:
               masks["sliding_attention"] = (
                   sliding_window_attention_mask.build_sliding_window_decode_mask(
                       sliding_window,
@@ -290,10 +287,7 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
                 " to the sliding window size."
             )
             is_decode = input_pos.shape[0] == 1
-            if (
-                kwargs.get("apply_gpu_composites", False)
-                and is_decode
-            ):
+            if kwargs.get("apply_gpu_composites", False) and is_decode:
               masks["sliding_attention"] = (
                   sliding_window_attention_mask.build_sliding_window_decode_mask(
                       sliding_window,
@@ -339,9 +333,8 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
       ret["valid_mask"] = valid_mask
 
     cache_runtime_args = {"cache_position": input_pos}
-    if (
-        kwargs.get("apply_gpu_composites", False)
-        or kwargs.get("use_sdpa_composite", False)
+    if kwargs.get("apply_gpu_composites", False) or kwargs.get(
+        "use_sdpa_composite", False
     ):
       param_tensor = kwargs.get("param_tensor", None)
       if (
@@ -659,8 +652,8 @@ class LiteRTExportableModuleForDecoderOnlyLMGenerate(
     else:
       decode_dynamic_shapes = {}
     decode_graph = {"decode": (inputs, decode_dynamic_shapes)}
-    if self.export_verifier:
-      verify_length = self.mtp_verifier_step
+
+    def _verify_graph(verify_length):
       tokens, tokens_dynamic_shape = self._get_input(
           batch_size,
           verify_length,
@@ -696,6 +689,25 @@ class LiteRTExportableModuleForDecoderOnlyLMGenerate(
         decode_dynamic_shapes.update(kv_cache_dynamic_shapes)
       else:
         decode_dynamic_shapes = {}
-      decode_graph["verify"] = (inputs, decode_dynamic_shapes)
+      return (inputs, decode_dynamic_shapes)
+
+    if self.export_verifier:
+      decode_graph["verify"] = _verify_graph(self.mtp_verifier_step)
+      extra_kwargs = getattr(export_config, "extra_kwargs", None) or {}
+      raw_extra_widths = extra_kwargs.get("verify_extra_widths")
+      if raw_extra_widths is not None:
+        if isinstance(raw_extra_widths, (int, str, bytes)):
+          raise ValueError(
+              "verify_extra_widths must be an iterable of integers >= 2, "
+              f"got {type(raw_extra_widths).__name__}."
+          )
+        for raw_width in raw_extra_widths:
+          width = int(raw_width)
+          if width < 2:
+            raise ValueError(
+                f"verify_extra_widths entries must be >= 2, got {width}."
+            )
+          if width != self.mtp_verifier_step:
+            decode_graph[f"verify_{width}"] = _verify_graph(width)
 
     return decode_graph
