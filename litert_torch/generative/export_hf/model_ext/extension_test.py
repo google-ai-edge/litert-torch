@@ -1359,6 +1359,57 @@ class ModelExtensionTest(parameterized.TestCase, googletest.TestCase):
             inputs['valid_mask'], torch.tensor(expected, dtype=torch.bool)
         )
 
+  def test_sliding_window_ring_buffer_mask_uses_position_valid_mask(self):
+    model = torch.nn.Module()
+    model.config = types.SimpleNamespace(
+        pad_token_id=0,
+        sliding_window=4,
+        layer_types=['sliding_attention', 'full_attention'],
+        model_type='gemma3_text',
+    )
+    export_cfg = ExportableModuleConfig(
+        model='dummy',
+        sliding_window_ring_buffer_size=32,
+    )
+    prefill = exportable_module.LiteRTExportableModuleForDecoderOnlyLMPrefill(
+        model, export_cfg
+    )
+    positions = torch.tensor([0, 1, 2, 0], dtype=torch.int32)
+    with_pad_tokens = prefill.adapt_inputs(
+        tokens=torch.zeros((1, 4), dtype=torch.int32),
+        embeddings=None,
+        input_pos=positions,
+        kv_cache=mock.Mock(),
+        mask=torch.zeros((1, 1, 4, 36), dtype=torch.float32),
+        use_bool_mask=True,
+    )
+    without_tokens = prefill.adapt_inputs(
+        tokens=None,
+        embeddings=torch.zeros((1, 4, 8), dtype=torch.float32),
+        input_pos=positions,
+        kv_cache=mock.Mock(),
+        mask=torch.zeros((1, 1, 4, 36), dtype=torch.float32),
+        use_bool_mask=True,
+    )
+    torch.testing.assert_close(
+        with_pad_tokens['attention_mask']['sliding_attention'],
+        without_tokens['attention_mask']['sliding_attention'],
+    )
+    # Right block (last 4 columns) marks real rows 0..2 valid and row 3 padded.
+    right_mask = with_pad_tokens['attention_mask']['sliding_attention'][
+        0, 0, :, -4:
+    ]
+    expected_right = torch.tensor(
+        [
+            [True, False, False, False],
+            [True, True, False, False],
+            [True, True, True, False],
+            [False, False, False, False],
+        ],
+        dtype=torch.bool,
+    )
+    torch.testing.assert_close(right_mask, expected_right)
+
   def test_inspector_analyzes_checkpoint_and_runs_dry_run_export(self):
     temp_dir = self.create_tempdir().full_path
     qwen3_cfg = {

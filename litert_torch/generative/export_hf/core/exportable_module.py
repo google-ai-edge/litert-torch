@@ -221,17 +221,6 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
       first_row = torch.arange(input_pos.shape[0], device=input_pos.device) == 0
       valid_mask = (pos > prev) | first_row
 
-    # Currently we generate the valid mask either from input tokens or position.
-    # But we should consider a unified way to do this or leave it to the
-    # pipeline to pass in as an argument.
-    if tokens is not None:
-      pad_token_id = getattr(text_config, "pad_token_id", 0)
-      if pad_token_id is None:
-        pad_token_id = 0
-      sliding_valid_mask = tokens != pad_token_id
-    else:
-      sliding_valid_mask = valid_mask
-
     if sliding_window is not None:
       masks = {
           "full_attention": mask,
@@ -262,7 +251,7 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
             else:
               masks["sliding_attention"] = (
                   sliding_window_attention_mask.build_full_mask_with_valid_mask(
-                      sliding_valid_mask,
+                      valid_mask,
                       sliding_window,
                       self.export_config.sliding_window_ring_buffer_size,
                       input_pos[0],
@@ -299,7 +288,7 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
             else:
               masks["sliding_attention"] = (
                   sliding_window_attention_mask.build_full_mask_with_valid_mask(
-                      sliding_valid_mask,
+                      valid_mask,
                       sliding_window,
                       self.export_config.sliding_window_ring_buffer_size,
                       input_pos[0],
