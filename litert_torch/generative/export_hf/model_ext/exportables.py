@@ -60,6 +60,30 @@ def get_prefill_decode_exportables(
   return None
 
 
+def get_embedder_exportable(
+    model_config: transformers.PretrainedConfig,
+    export_config: exportable_module.ExportableModuleConfig,
+):
+  """Returns a custom `embedder` exportable class or `None`.
+
+  Delegates to `ModelExtension.get_embedder_exportable`. When `None` is
+  returned, `core/export_lib.py` falls back to the generic
+  `LiteRTExportableModuleForEmbedder`.
+
+  Args:
+    model_config: Loaded `PretrainedConfig` for the checkpoint.
+    export_config: Active `ExportableModuleConfig`.
+
+  Returns:
+    An embedder exportable module class, or `None` if the generic one should
+    be used.
+  """
+  ext = extension_lib.resolve_model_extension(model_config, export_config)
+  if ext is not None:
+    return ext.get_embedder_exportable(model_config, export_config)
+  return None
+
+
 def get_vision_exportables(
     model_config: transformers.PretrainedConfig,
     export_config: exportable_module.ExportableModuleConfig | None = None,
