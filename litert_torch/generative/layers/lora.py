@@ -288,13 +288,21 @@ class LoRA:
     adapters = []
 
     for i in range(config.num_layers):
-      block_config = config.block_config(i)
-      q_per_kv = (
-          block_config.attn_config.num_heads
-          // block_config.attn_config.num_query_groups
-      )
-      q_out_dim = q_per_kv * block_config.attn_config.head_dim
-      k_out_dim = v_out_dim = block_config.attn_config.head_dim
+      attn_config = config.block_config(i).attn_config
+      num_query_groups = attn_config.num_query_groups
+      if (
+          num_query_groups is None
+          or num_query_groups <= 0
+          or attn_config.num_heads % num_query_groups != 0
+      ):
+        raise ValueError(
+            "num_query_groups must be a positive divisor of num_heads, got"
+            f" num_heads={attn_config.num_heads},"
+            f" num_query_groups={num_query_groups}."
+        )
+      head_dim = attn_config.head_dim
+      q_out_dim = attn_config.num_heads * head_dim
+      k_out_dim = v_out_dim = num_query_groups * head_dim
       attention_lora = AttentionLoRA(
           query=LoRAWeight(
               a_prime=tensor_generator((config.embedding_dim, rank), dtype),
@@ -309,14 +317,7 @@ class LoRA:
               b_prime=tensor_generator((rank, v_out_dim), dtype),
           ),
           output=LoRAWeight(
-              a_prime=tensor_generator(
-                  (
-                      block_config.attn_config.num_heads
-                      * block_config.attn_config.head_dim,
-                      rank,
-                  ),
-                  dtype,
-              ),
+              a_prime=tensor_generator((q_out_dim, rank), dtype),
               b_prime=tensor_generator((rank, config.embedding_dim), dtype),
           ),
       )

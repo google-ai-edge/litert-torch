@@ -179,6 +179,83 @@ class TestLora(googletest.TestCase):
     recovered_lora = lora_utils.LoRA.from_flatbuffers(flatbuffer_model)
     self.assertEqual(lora, recovered_lora)
 
+  def test_lora_gqa_and_mha_shapes(self):
+    """Tests LoRA projection dims include num_query_groups for GQA and MHA."""
+    for num_heads, num_query_groups in [(4, 2), (4, 4), (4, 1)]:
+      with self.subTest(num_heads=num_heads, num_query_groups=num_query_groups):
+        head_dim = 8
+        rank = 4
+        embedding_dim = 16
+        attn_config = cfg.AttentionConfig(
+            num_heads=num_heads,
+            head_dim=head_dim,
+            num_query_groups=num_query_groups,
+        )
+        config = cfg.ModelConfig(
+            embedding_dim=embedding_dim,
+            block_configs=cfg.TransformerBlockConfig(
+                attn_config=attn_config, ff_config=None
+            ),
+            num_layers=1,
+            max_seq_len=None,
+            vocab_size=None,
+        )
+        lora = lora_utils.LoRA.zeros(rank=rank, config=config)
+        attn = lora.adapters[0].attention
+        self.assertEqual(attn.query.b_prime.shape, (rank, num_heads * head_dim))
+        self.assertEqual(
+            attn.key.b_prime.shape, (rank, num_query_groups * head_dim)
+        )
+        self.assertEqual(
+            attn.value.b_prime.shape, (rank, num_query_groups * head_dim)
+        )
+        self.assertEqual(
+            attn.output.a_prime.shape, (num_heads * head_dim, rank)
+        )
+        self.assertEqual(attn.output.b_prime.shape, (rank, embedding_dim))
+        x = torch.zeros((1, 3, embedding_dim))
+        q_per_kv = num_heads // num_query_groups
+        q = lora_utils.apply_lora(
+            x, attn.query, shape=(1, 3, num_query_groups, q_per_kv * head_dim)
+        )
+        q_transposed = lora_utils.apply_lora(
+            x, attn.query, shape=(1, 3, num_heads, head_dim)
+        )
+        k = lora_utils.apply_lora(
+            x, attn.key, shape=(1, 3, num_query_groups, head_dim)
+        )
+        v = lora_utils.apply_lora(
+            x, attn.value, shape=(1, 3, num_query_groups, head_dim)
+        )
+        y = torch.zeros((1, 3, num_heads * head_dim))
+        out = lora_utils.apply_lora(y, attn.output)
+        self.assertEqual(q.shape, (1, 3, num_query_groups, q_per_kv * head_dim))
+        self.assertEqual(q_transposed.shape, (1, 3, num_heads, head_dim))
+        self.assertEqual(k.shape, (1, 3, num_query_groups, head_dim))
+        self.assertEqual(v.shape, (1, 3, num_query_groups, head_dim))
+        self.assertEqual(out.shape, (1, 3, embedding_dim))
+
+  def test_lora_invalid_num_query_groups_raises(self):
+    """Tests invalid num_query_groups fails fast in LoRA.zeros."""
+    for num_query_groups in [None, 0, -1, 3]:
+      with self.subTest(num_query_groups=num_query_groups):
+        config = cfg.ModelConfig(
+            embedding_dim=16,
+            block_configs=cfg.TransformerBlockConfig(
+                attn_config=cfg.AttentionConfig(
+                    num_heads=4,
+                    head_dim=8,
+                    num_query_groups=num_query_groups,
+                ),
+                ff_config=None,
+            ),
+            num_layers=1,
+            max_seq_len=None,
+            vocab_size=None,
+        )
+        with self.assertRaises(ValueError):
+          lora_utils.LoRA.zeros(rank=4, config=config)
+
   def _get_test_config(self, num_layers, head_dim, num_query_groups):
     """Returns a test model config."""
     attn_config = cfg.AttentionConfig(

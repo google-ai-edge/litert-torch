@@ -14,6 +14,7 @@
 # ==============================================================================
 
 from litert_torch.generative.layers import attention
+from litert_torch.generative.layers import lora as lora_utils
 from litert_torch.generative.layers import model_config as cfg
 import torch
 
@@ -78,6 +79,68 @@ class AttentionTest(parameterized.TestCase):
     attn_mask = torch.ones((1, 1, 10, 10), dtype=torch.float32)
     out = self_atten(x, rope=None, mask=attn_mask)
     self.assertEqual(out.shape, expected_shape)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="gqa_split_after_proj",
+          num_heads=4,
+          num_query_groups=2,
+          qkv_transpose_before_split=False,
+      ),
+      dict(
+          testcase_name="gqa_transpose_before_split",
+          num_heads=4,
+          num_query_groups=2,
+          qkv_transpose_before_split=True,
+      ),
+      dict(
+          testcase_name="mha_split_after_proj",
+          num_heads=4,
+          num_query_groups=4,
+          qkv_transpose_before_split=False,
+      ),
+      dict(
+          testcase_name="mqa_transpose_before_split",
+          num_heads=4,
+          num_query_groups=1,
+          qkv_transpose_before_split=True,
+      ),
+  )
+  def test_causal_self_attention_with_lora(
+      self,
+      num_heads: int,
+      num_query_groups: int,
+      qkv_transpose_before_split: bool,
+  ):
+    embedding_dim = 16
+    head_dim = 8
+    attn_config = cfg.AttentionConfig(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        num_query_groups=num_query_groups,
+        qkv_transpose_before_split=qkv_transpose_before_split,
+        attn_type=cfg.AttentionType.GLOBAL,
+    )
+    model_cfg = cfg.ModelConfig(
+        embedding_dim=embedding_dim,
+        block_configs=cfg.TransformerBlockConfig(
+            attn_config=attn_config, ff_config=None
+        ),
+        num_layers=1,
+        max_seq_len=None,
+        vocab_size=None,
+    )
+    lora = lora_utils.LoRA.zeros(rank=4, config=model_cfg)
+    self_atten = attention.CausalSelfAttention(
+        dim=embedding_dim,
+        config=attn_config,
+        enable_hlfb=False,
+    ).eval()
+    x = torch.randn(1, 3, embedding_dim)
+    attn_mask = torch.ones((1, 1, 3, 3), dtype=torch.float32)
+    with torch.no_grad():
+      out = self_atten(x, rope=None, mask=attn_mask, lora=lora.adapters[0])
+    self.assertEqual(out.shape, (1, 3, embedding_dim))
 
   def test_cross_attention(self):
     norm_config = cfg.NormalizationConfig(
