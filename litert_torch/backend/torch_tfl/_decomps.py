@@ -282,6 +282,34 @@ def _aten_cat_decomp(tensors, dim=0):
   return torch.ops.tfl.concatenation(processed_tensors, dim)
 
 
+def _fill_with_dtype(size, fill_value, dtype):
+  """Fills a tensor of shape `size` with `fill_value` as type `dtype`.
+
+  `tfl.fill` infers its element type from the Python fill value, so for example
+  `torch.ones(..., dtype=torch.float32)` would become an int64 fill. Convert
+  the fill value to the requested kind first, and cast if the width differs.
+
+  Args:
+    size: The output shape.
+    fill_value: The fill value.
+    dtype: The requested element type, or None to infer it from `fill_value`.
+
+  Returns:
+    The filled tensor.
+  """
+  if dtype is not None and isinstance(fill_value, (bool, int, float)):
+    if dtype.is_floating_point:
+      fill_value = float(fill_value)
+    elif dtype == torch.bool:
+      fill_value = bool(fill_value)
+    else:
+      fill_value = int(fill_value)
+  output = torch.ops.tfl.fill(tuple(size), fill_value)
+  if dtype is not None and output.dtype != dtype:
+    output = output.to(dtype)
+  return output
+
+
 @register_decomp(torch.ops.aten.full.default)
 def _aten_full_decomp(
     size,
@@ -291,7 +319,7 @@ def _aten_full_decomp(
     device=None,
     pin_memory=None,
 ):
-  return torch.ops.tfl.fill(tuple(size), fill_value)
+  return _fill_with_dtype(size, fill_value, dtype)
 
 
 @register_decomp(torch.ops.aten.full_like.default)
@@ -304,7 +332,9 @@ def _aten_full_like_decomp(
     pin_memory=None,
     memory_format=None,
 ):
-  return torch.ops.tfl.fill(tuple(x.shape), fill_value)
+  return _fill_with_dtype(
+      x.shape, fill_value, dtype if dtype is not None else x.dtype
+  )
 
 
 @register_decomp(torch.ops.aten.view.default)
