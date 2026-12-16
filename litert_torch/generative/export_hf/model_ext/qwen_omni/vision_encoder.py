@@ -133,7 +133,7 @@ class QwenOmniVisionEncoderWrapper(nn.Module):
           persistent=False,
       )
     with torch.no_grad():
-      rotary = visual.rotary_pos_emb
+      rotary = getattr(visual, "rotary_emb", None) or visual.rotary_pos_emb
       pos_dev = rotary.inv_freq.device
       position_ids = position_ids.to(pos_dev)
       window_index_dev = window_index.to(pos_dev)

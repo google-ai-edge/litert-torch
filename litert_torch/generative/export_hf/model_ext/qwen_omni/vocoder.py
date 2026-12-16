@@ -276,7 +276,10 @@ class QwenOmniVocoderWrapper(nn.Module):
           dtype=dit_dtype,
       )
       pos_ids = torch.arange(mel_len, device=dit_dev).unsqueeze(0)
-      cos, sin = self.dit.rotary_embed(dummy_x, pos_ids)
+      rotary_emb = (
+          getattr(self.dit, "rotary_emb", None) or self.dit.rotary_embed
+      )
+      cos, sin = rotary_emb(dummy_x, pos_ids)
       self.register_buffer(
           "_dit_rope_cos",
           cos.detach().to(torch.float32).unsqueeze(1).contiguous(),
