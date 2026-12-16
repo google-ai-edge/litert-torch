@@ -29,12 +29,17 @@ def patched_version(distribution_name: str) -> str:
 importlib.metadata.version = patched_version
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from litert_torch.generative.export_hf.core import cache as cache_lib
 from litert_torch.generative.export_hf.core import exportable_module_config
+from litert_torch.generative.export_hf.core.external_rope import preprocess_model as external_rope_preprocess_model
 from litert_torch.generative.export_hf.core.split_cache import cache as split_cache_lib
+from litert_torch.generative.export_hf.core.split_cache import exportable_module as split_cache_module
+from litert_torch.generative.export_hf.model_ext import extension as extension_lib
 from litert_torch.generative.export_hf.model_ext.qwen3_5 import exportable_module as qwen3_5_exportable
 from litert_torch.generative.export_hf.model_ext.qwen3_5 import modeling_qwen3_5_static
 import torch
+from torch import overrides as torch_overrides
 from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3_5Config, Qwen3_5TextConfig
 from transformers import DynamicCache
 
@@ -492,6 +497,295 @@ class Qwen35ExportableTest(absltest.TestCase):
     self.assertIsInstance(plain_out, _PlainOutput)
     self.assertNotIn("cache", plain_out.kwargs)
     self.assertIsNotNone(plain_out.kwargs["past_key_values"])
+
+
+_SPLIT_CACHE_LEN = 32
+_SPLIT_PREFILL_LEN = 8
+# Masked values of the LiteRT-LM NPU runtime's float masks
+# (runtime/executor/npu/llm_litert_npu_mask.cc).
+_RUNTIME_F32_MASKED = -1e9
+_RUNTIME_F16_MASKED = float("-inf")
+
+
+def _split_test_config() -> Qwen3_5TextConfig:
+  return Qwen3_5TextConfig(
+      vocab_size=1000,
+      hidden_size=256,
+      intermediate_size=512,
+      num_hidden_layers=4,
+      num_attention_heads=4,
+      num_key_value_heads=2,
+      max_position_embeddings=2048,
+      layer_types=[
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+      ],
+      linear_conv_kernel_dim=4,
+      linear_key_head_dim=32,
+      linear_value_head_dim=32,
+      linear_num_key_heads=4,
+      linear_num_value_heads=4,
+      head_dim=64,
+      pad_token_id=0,
+      rope_parameters={"rope_type": "default"},
+  )
+
+
+def _runtime_split_mask(start, seq_len, num_valid, masked_value):
+  """Builds a split mask like the LiteRT-LM NPU runtime.
+
+  Unlike `SplitAttentionMaskBuilder`, the runtime masks padded key columns
+  only, so padded query rows still attend to the real tokens.
+
+  Args:
+    start: Position of the first token of the chunk.
+    seq_len: Chunk length.
+    num_valid: Number of real (non-padded) tokens at the start of the chunk.
+    masked_value: Value of masked entries; visible entries are 0.
+
+  Returns:
+    The [1, 1, seq_len, cache_len + seq_len] float32 mask.
+  """
+  q = torch.arange(seq_len).unsqueeze(1)
+  past = torch.arange(_SPLIT_CACHE_LEN).unsqueeze(0) < start
+  k = torch.arange(seq_len).unsqueeze(0)
+  current = (k <= q) & (k < num_valid)
+  visible = torch.cat([past.expand(seq_len, -1), current], dim=-1)
+  mask = torch.where(
+      visible, torch.tensor(0.0), torch.tensor(masked_value)
+  ).to(torch.float32)
+  return mask[None, None]
+
+
+def _to_split_input_cache(persistent, sample_cache):
+  """Copies a `LiteRTLMCache` into a split-cache input `LiteRTLMSplitCache`."""
+  for dst, src in zip(sample_cache.layers, persistent.layers):
+    if isinstance(dst, cache_lib.LiteRTLMConvCacheLayer):
+      dst.conv_states = src.conv_states.clone()
+      dst.recurrent_states = src.recurrent_states.clone()
+    else:
+      dst.keys = (src.keys.clone(), None)
+      dst.values = (src.values.clone(), None)
+  return sample_cache
+
+
+def _fill_slice(slice_cache, outputs):
+  """Writes split-cache `kv_slice_*` outputs into a `LiteRTLMCache` slice."""
+  for i, layer in enumerate(slice_cache.layers):
+    key = str(i)
+    if isinstance(layer, cache_lib.LiteRTLMConvCacheLayer):
+      layer.conv_states = outputs["kv_slice_c"][key]
+      layer.recurrent_states = outputs["kv_slice_r"][key]
+    else:
+      layer.keys = outputs["kv_slice_k"][key]
+      layer.values = outputs["kv_slice_v"][key]
+  return slice_cache
+
+
+class _Int16ActivationQuantMode(torch_overrides.TorchFunctionMode):
+  """Rounds every float op result to per-tensor symmetric int16.
+
+  Emulates an accelerator that runs the graph with integer activations, each
+  tensor quantized over its own value range.
+  """
+
+  def __torch_function__(self, func, types, args=(), kwargs=None):
+    out = func(*args, **(kwargs or {}))
+    if not isinstance(out, torch.Tensor) or not out.is_floating_point():
+      return out
+    amax = out.abs().amax() if out.numel() else torch.tensor(0.0)
+    if amax == 0:
+      return out
+    scale = amax / 32767
+    return (out / scale).round().clamp(-32768, 32767) * scale
+
+
+class Qwen35SplitCacheTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("builder_mask", "builder"),
+      ("runtime_f32_mask", "runtime_f32"),
+      ("runtime_f16_mask", "runtime_f16"),
+      ("runtime_int16_mask", "runtime_int16"),
+      ("runtime_int8_mask", "runtime_int8"),
+  )
+  def test_valid_mask_from_split_mask(self, encoding):
+    for seq_len, num_valid in ((1, 1), (8, 8), (8, 5), (8, 1)):
+      valid = torch.arange(seq_len).unsqueeze(0) < num_valid
+      if encoding == "builder":
+        mask = split_cache_module.SplitAttentionMaskBuilder(
+            exportable_module_config.ExportableModuleConfig(
+                model="dummy",
+                split_cache=True,
+                cache_length=_SPLIT_CACHE_LEN,
+                prefill_lengths=[seq_len],
+            )
+        )(
+            torch.zeros((1, seq_len), dtype=torch.int32),
+            torch.tensor(3, dtype=torch.int32),
+            valid,
+        )["mask"].mask
+      else:
+        masked = {
+            "runtime_f32": _RUNTIME_F32_MASKED,
+            "runtime_f16": _RUNTIME_F16_MASKED,
+            # Dequantized int16 (0 / -32767) and int8 (127 / -128, zero point
+            # 127) masks covering the f32 range.
+            "runtime_int16": -32767 * (1e9 / 32767),
+            "runtime_int8": -255 * (1e9 / 255),
+        }[encoding]
+        mask = _runtime_split_mask(3, seq_len, num_valid, masked)
+      embeddings = torch.zeros((1, seq_len, 4))
+      torch.testing.assert_close(
+          qwen3_5_exportable.valid_mask_from_split_mask(
+              embeddings, {"global": mask}
+          ),
+          valid.to(torch.float32),
+          msg=f"seq_len={seq_len} num_valid={num_valid}",
+      )
+
+  def test_valid_mask_from_split_mask_with_integer_activations(self):
+    # An accelerator may quantize the mask (range ~1e9) to integers. The valid
+    # mask must survive: arithmetic such as `1 + mask` would round to the
+    # masked value and mark every token as padding.
+    for seq_len, num_valid in ((1, 1), (8, 5)):
+      mask = _runtime_split_mask(3, seq_len, num_valid, _RUNTIME_F32_MASKED)
+      with _Int16ActivationQuantMode():
+        got = qwen3_5_exportable.valid_mask_from_split_mask(
+            torch.zeros((1, seq_len, 4)), {"global": mask}
+        )
+      torch.testing.assert_close(
+          got,
+          (torch.arange(seq_len).unsqueeze(0) < num_valid).to(torch.float32),
+      )
+
+  @parameterized.product(
+      fuse_qkv=(False, True),
+      mask_encoding=("builder", "runtime_f32", "runtime_f16"),
+  )
+  def test_prefill_decode_logits_match_hf(self, fuse_qkv, mask_encoding):
+    config = _split_test_config()
+    torch.manual_seed(0)
+    model = AutoModelForCausalLM.from_config(config).eval()
+    # Two prefill chunks (8 + 4 real tokens, right-padded), then decode.
+    num_prompt, num_decode = 12, 6
+    ids = torch.randint(1, config.vocab_size, (1, num_prompt + num_decode))
+    with torch.no_grad():
+      want_logits = model(input_ids=ids).logits[0]
+
+    # As export_lib does for `split_cache`.
+    model = external_rope_preprocess_model.inject_rotary_position_embedding(
+        model
+    )
+    export_cfg = exportable_module_config.ExportableModuleConfig(
+        model="qwen3_5_dummy",
+        split_cache=True,
+        cache_length=_SPLIT_CACHE_LEN,
+        prefill_lengths=[_SPLIT_PREFILL_LEN],
+        fuse_qkv=fuse_qkv,
+    )
+    ext = extension_lib.get_model_extension("qwen3_5_text")
+    rope = modeling_qwen3_5_static.Qwen3_5StaticRotaryEmbedding(config)
+    mask_builder = split_cache_module.SplitAttentionMaskBuilder(export_cfg)
+    cache_update = split_cache_module.CacheUpdate()
+
+    def run(module, sig, token_ids, start, num_valid, persistent):
+      t = token_ids.shape[1]
+      inputs, _ = module.get_sample_inputs(config)[sig]
+      pos = torch.arange(start, start + t, dtype=torch.int32)
+      valid = torch.arange(t).unsqueeze(0) < num_valid
+      cos, sin = rope(torch.zeros(1), pos)
+      inputs["pos_emb"] = {"cos": cos.unsqueeze(2), "sin": sin.unsqueeze(2)}
+      if mask_encoding == "builder":
+        mask = mask_builder(
+            token_ids.to(torch.int32),
+            torch.tensor(start, dtype=torch.int32),
+            valid,
+        )["mask"].mask
+      else:
+        masked = (
+            _RUNTIME_F32_MASKED
+            if mask_encoding == "runtime_f32"
+            else _RUNTIME_F16_MASKED
+        )
+        mask = _runtime_split_mask(start, t, num_valid, masked)
+      inputs["mask"] = {"global": mask}
+      inputs["embeddings"] = model.model.embed_tokens(token_ids)
+      inputs["kv_cache"] = _to_split_input_cache(persistent, inputs["kv_cache"])
+      outputs = module(**inputs)
+      cu_sig = "decode_cache_update" if t == 1 else f"prefill_cache_update_{t}"
+      cu_inputs, _ = cache_update.get_sample_inputs(config, export_cfg)[cu_sig]
+      cu_inputs["kv_cache"] = persistent
+      cu_inputs["kv_slice"] = _fill_slice(cu_inputs["kv_slice"], outputs)
+      cu_inputs["input_pos"] = pos
+      cu_inputs["valid_mask"] = valid
+      persistent = cache_update(**cu_inputs)["kv_cache"]
+      return outputs, persistent
+
+    with torch.no_grad(), ext.patch_context(), ext.patch_model(
+        model, export_cfg
+    ):
+      prefill_cls, decode_cls = ext.get_prefill_decode_exportables(
+          config, export_cfg
+      )
+      prefill = prefill_cls(model, export_cfg).eval()
+      decode = decode_cls(model, export_cfg).eval()
+      linear_attn = prefill.model.static_model.model.layers[0].linear_attn
+      self.assertEqual(linear_attn._use_fused_gdn_block(torch.zeros(1, 1, 1)),  # pylint: disable=protected-access
+                       fuse_qkv)
+      persistent = cache_lib.LiteRTLMCache.create_from_config(
+          config, export_cfg
+      )
+      for start in range(0, num_prompt, _SPLIT_PREFILL_LEN):
+        n = min(_SPLIT_PREFILL_LEN, num_prompt - start)
+        chunk = torch.zeros((1, _SPLIT_PREFILL_LEN), dtype=torch.long)
+        chunk[0, :n] = ids[0, start : start + n]
+        _, persistent = run(
+            prefill,
+            f"prefill_{_SPLIT_PREFILL_LEN}",
+            chunk,
+            start,
+            n,
+            persistent,
+        )
+      for step in range(num_decode):
+        pos = num_prompt + step
+        outputs, persistent = run(
+            decode, "decode", ids[:, pos : pos + 1], pos, 1, persistent
+        )
+        torch.testing.assert_close(
+            outputs["logits"][0, -1],
+            want_logits[pos],
+            rtol=5e-3,
+            atol=5e-3,
+            msg=f"decode position {pos}",
+        )
+
+  def test_decode_has_no_valid_mask(self):
+    config = _split_test_config()
+    model = external_rope_preprocess_model.inject_rotary_position_embedding(
+        AutoModelForCausalLM.from_config(config).eval()
+    )
+    export_cfg = exportable_module_config.ExportableModuleConfig(
+        model="qwen3_5_dummy",
+        split_cache=True,
+        cache_length=_SPLIT_CACHE_LEN,
+        prefill_lengths=[_SPLIT_PREFILL_LEN],
+    )
+    decode = qwen3_5_exportable.LiteRTSplitCacheExportableModuleForQwen3_5Generate(
+        model, export_cfg
+    )
+    prefill = qwen3_5_exportable.LiteRTSplitCacheExportableModuleForQwen3_5Prefill(
+        model, export_cfg
+    )
+    decode_inputs, _ = decode.get_sample_inputs(config)["decode"]
+    prefill_inputs, _ = prefill.get_sample_inputs(config)[
+        f"prefill_{_SPLIT_PREFILL_LEN}"
+    ]
+    self.assertNotIn("valid_mask", decode.adapt_inputs(**decode_inputs))
+    self.assertIn("valid_mask", prefill.adapt_inputs(**prefill_inputs))
 
 
 if __name__ == "__main__":
