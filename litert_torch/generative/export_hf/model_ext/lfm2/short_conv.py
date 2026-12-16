@@ -68,8 +68,14 @@ class Lfm2ShortConv(modeling_lfm2.Lfm2ShortConv):
     elif valid_mask is None:
       # Fallback to cache_position
       if cache_position is not None:
-        valid_mask = torch.ones_like(cache_position, dtype=torch.bool)
-        valid_mask[1:] = cache_position[1:] > cache_position[:-1]
+        # The first row and every row whose position increases are valid;
+        # padding rows have position 0. Shifting with `cat` instead of slicing
+        # `[1:]` adds no length guard under torch.export with a dynamic length.
+        prev = torch.cat((cache_position[:1], cache_position), dim=0)[:-1]
+        row_idx = torch.arange(
+            cache_position.shape[0], device=cache_position.device
+        )
+        valid_mask = (cache_position > prev) | (row_idx == 0)
       else:
         valid_mask = None
     else:
