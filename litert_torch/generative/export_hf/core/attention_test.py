@@ -197,6 +197,73 @@ class AttentionTest(parameterized.TestCase):
               torch.allclose(expected, uncapped, rtol=1e-2, atol=1e-2)
           )
 
+  @parameterized.named_parameters(
+      dict(testcase_name='batch1', batch_size=1),
+      dict(testcase_name='batch2', batch_size=2),
+  )
+  def test_dynamic_shape_gqa_export(self, batch_size):
+    num_query_heads = 4
+    num_kv_heads = 2
+    num_kv_groups = num_query_heads // num_kv_heads
+    head_dim = 64
+
+    class _TransposedAttentionWrapper(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.num_key_value_groups = num_kv_groups
+
+      def forward(self, query, key_cache, value_cache, mask):
+        out, _ = attention_lib.transposed_attention(
+            self,
+            query,
+            key_cache,
+            value_cache,
+            mask,
+            k_ts_idx=2,
+            v_ts_idx=3,
+        )
+        return out.reshape(query.shape[0], query.shape[2], -1).contiguous()
+
+    wrapper = _TransposedAttentionWrapper().eval()
+    t_dim = torch.export.Dim('prefill_length', min=1, max=64)
+    s_dim = torch.export.Dim('cache_length')
+    sample_query = torch.randn(batch_size, num_query_heads, 16, head_dim)
+    sample_key = torch.randn(1, batch_size * num_kv_heads, 32, head_dim)
+    sample_value = torch.randn(1, batch_size * num_kv_heads, head_dim, 32)
+    sample_mask = torch.zeros(1, 1, 16, 32)
+
+    exported = torch.export.export(
+        wrapper,
+        (sample_query, sample_key, sample_value, sample_mask),
+        dynamic_shapes=(
+            {2: t_dim},
+            {2: s_dim},
+            {3: s_dim},
+            {2: t_dim, 3: s_dim},
+        ),
+    )
+
+    torch.manual_seed(0)
+    for seq_len, cache_len in ((1, 8), (2, 16), (5, 12)):
+      with self.subTest(seq_len=seq_len, cache_len=cache_len):
+        query = torch.randn(batch_size, num_query_heads, seq_len, head_dim)
+        key = torch.randn(batch_size, num_kv_heads, cache_len, head_dim)
+        value = torch.randn(batch_size, num_kv_heads, cache_len, head_dim)
+        mask = torch.where(
+            torch.arange(seq_len)[:, None] >= torch.arange(cache_len)[None, :],
+            0.0,
+            -400.0,
+        ).reshape(1, 1, seq_len, cache_len)
+        key_cache, value_cache = _adapt_inputs(
+            'lrt_transposed_attention', key, value
+        )
+        expected = _reference_attention(
+            query, key, value, mask, num_kv_groups, None, None
+        ).reshape(batch_size, seq_len, -1)
+        actual = exported.module()(query, key_cache, value_cache, mask)
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
 
 class TransposedAttentionIsCausalTest(parameterized.TestCase):
 
