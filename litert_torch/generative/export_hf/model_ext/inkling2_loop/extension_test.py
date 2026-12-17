@@ -127,9 +127,7 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
   def test_export_defaults_enable_v2(self):
     defaults = inkling2_ext.Inkling2LoopExtension().get_export_defaults({})
     self.assertTrue(defaults.export_kwargs["use_v2"])
-    self.assertEqual(
-        defaults.export_kwargs["litert_lm_llm_metadata_override"], "inkling2"
-    )
+    self.assertNotIn("litert_lm_llm_metadata_override", defaults.export_kwargs)
     # Sampler defaults should defer to the checkpoint's generation_config.json.
     self.assertNotIn("sampler_top_k", defaults.export_kwargs)
     self.assertNotIn("sampler_top_p", defaults.export_kwargs)

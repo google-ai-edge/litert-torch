@@ -34,9 +34,13 @@ from litert_torch.generative.export_hf.model_ext.inkling2_loop import cache as _
 from litert_torch.generative.export_hf.model_ext.inkling2_loop import exportable_module as inkling2_exportable
 from litert_torch.generative.export_hf.model_ext.inkling2_loop import metadata_builder as inkling2_metadata
 from litert_torch.generative.export_hf.model_ext.inkling2_loop import modeling_inkling2_loop_static
+from litert_torch.generative.export_hf.model_ext.inkling2_loop import modeling_inkling2_vision_static
+from litert_torch.generative.export_hf.model_ext.inkling2_loop import vision_exportable as inkling2_vision_exportable
 from litert_torch.generative.layers import moe as moe_lib
 import torch
 import transformers
+
+from litert_lm_builder.runtime.proto import llm_model_type_pb2
 
 _WRAPPER_PREFIXES = (
     "static_model.",
@@ -192,6 +196,77 @@ def _to_channels_last_conv_weight(tensor: torch.Tensor) -> torch.Tensor:
 _LAYER_PARAM_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
 _MSG_QUERY_RE = re.compile(r"^model\.message_input\.queries\.(\d+)$")
 _CONV_WEIGHT_RE = re.compile(r"^(.+)\.conv_weight$")
+_VISION_LAYER_PARAM_RE = re.compile(
+    r"^(?:model\.)?visual\.backbone\.layers\.(\d+)\.(.+)$"
+)
+
+# Vision layer parameter suffixes that differ between raw (`visual.backbone.*`)
+# and upstream HF (`vision_tower.*`) checkpoints: `static -> (raw, hf)`.
+_VISION_LAYER_SUFFIX_MAP: dict[str, tuple[str, str]] = {
+    "ln_1.weight": ("ln_1.weight", "layernorm_before.weight"),
+    "ln_1.bias": ("ln_1.bias", "layernorm_before.bias"),
+    "ln_2.weight": ("ln_2.weight", "layernorm_after.weight"),
+    "ln_2.bias": ("ln_2.bias", "layernorm_after.bias"),
+    "ls_1_gamma": ("ls_1.gamma", "lambda_1"),
+    "ls_2_gamma": ("ls_2.gamma", "lambda_2"),
+    "mlp.c_fc.weight": ("mlp.c_fc.weight", "mlp.fc1.weight"),
+    "mlp.c_fc.bias": ("mlp.c_fc.bias", "mlp.fc1.bias"),
+    "mlp.c_proj.weight": ("mlp.c_proj.weight", "mlp.fc2.weight"),
+    "mlp.c_proj.bias": ("mlp.c_proj.bias", "mlp.fc2.bias"),
+}
+
+# Vision layer parameter suffixes shared verbatim between raw and HF formats.
+_VISION_LAYER_SHARED_SUFFIXES: frozenset[str] = frozenset({
+    "self_attn.q_proj.weight",
+    "self_attn.q_proj.bias",
+    "self_attn.k_proj.weight",
+    "self_attn.k_proj.bias",
+    "self_attn.v_proj.weight",
+    "self_attn.v_proj.bias",
+    "self_attn.out_proj.weight",
+    "self_attn.out_proj.bias",
+})
+
+# Maps non-layer static vision parameter suffixes (after stripping `model.`)
+# to (raw_key_suffix_under_visual, hf_key_suffix_under_vision_tower).
+_VISION_TOP_LEVEL_MAP: dict[str, tuple[str, str]] = {
+    "visual.backbone.embeddings.patch_embedding.weight": (
+        "backbone.embeddings.patch_embedding.weight",
+        "embeddings.patch_embedding.weight",
+    ),
+    "visual.backbone.embeddings.class_embedding": (
+        "backbone.embeddings.class_embedding",
+        "embeddings.class_embedding",
+    ),
+    "visual.backbone.embeddings.cls_position_embedding": (
+        "backbone.embeddings.cls_position_embedding",
+        "embeddings.cls_position_embedding",
+    ),
+    "visual.backbone.ln_pre.weight": (
+        "backbone.ln_pre.weight",
+        "pre_layernorm.weight",
+    ),
+    "visual.backbone.ln_pre.bias": (
+        "backbone.ln_pre.bias",
+        "pre_layernorm.bias",
+    ),
+    "visual.merger.proj_in.weight": (
+        "proj_in.weight",
+        "merger.linear_1.weight",
+    ),
+    "visual.merger.proj_in.bias": (
+        "proj_in.bias",
+        "merger.linear_1.bias",
+    ),
+    "visual.merger.proj_out.weight": (
+        "proj_out.weight",
+        "merger.linear_2.weight",
+    ),
+    "visual.merger.proj_out.bias": (
+        "proj_out.bias",
+        "merger.linear_2.bias",
+    ),
+}
 
 _CONV_TAP_PREFIX_TO_RAW: dict[str, str] = {
     "self_attn.k_proj.sconv": "attn.k_sconv.weight",
@@ -250,11 +325,69 @@ def _try_load_with_prefixes(
   return None
 
 
+def _try_load_vision(
+    try_load: Callable[[str], Any], raw_suffix: str, hf_suffix: str
+) -> torch.Tensor | None:
+  """Loads a vision tensor from raw (`visual.*`) or HF (`vision_tower.*`)."""
+  for key in (
+      f"model.visual.{raw_suffix}",
+      f"visual.{raw_suffix}",
+      f"model.vision_tower.{hf_suffix}",
+      f"vision_tower.{hf_suffix}",
+  ):
+    tensor = try_load(key)
+    if tensor is not None:
+      return tensor
+  return None
+
+
+def _resolve_vision_tensor(
+    stripped: str, try_load: Callable[[str], Any]
+) -> torch.Tensor | None:
+  """Resolves static `Inkling2StaticVisionModel` parameters from raw or HF keys."""
+  norm = stripped.removeprefix("model.")
+  if not norm.startswith("visual."):
+    return None
+
+  if norm == "visual.backbone.embeddings.pos_embed_proj.weight":
+    raw = _try_load_vision(
+        try_load,
+        "backbone.embeddings.position_embedding",
+        "embeddings.position_embedding.weight",
+    )
+    if raw is not None:
+      return raw.transpose(0, 1).contiguous()
+    return None
+
+  top_entry = _VISION_TOP_LEVEL_MAP.get(norm)
+  if top_entry is not None:
+    return _try_load_vision(try_load, top_entry[0], top_entry[1])
+
+  vm = _VISION_LAYER_PARAM_RE.match(stripped)
+  if vm is not None:
+    layer_idx = int(vm.group(1))
+    suffix = vm.group(2)
+    if suffix in _VISION_LAYER_SHARED_SUFFIXES:
+      raw_suffix, hf_suffix = suffix, suffix
+    else:
+      layer_entry = _VISION_LAYER_SUFFIX_MAP.get(suffix)
+      if layer_entry is None:
+        return None
+      raw_suffix, hf_suffix = layer_entry
+    return _try_load_vision(
+        try_load,
+        f"backbone.layers.{layer_idx}.{raw_suffix}",
+        f"layers.{layer_idx}.{hf_suffix}",
+    )
+  return None
+
+
 @extension_lib.register_model_extension(override=False)
 class Inkling2LoopExtension(extension_lib.ModelExtension):
   """`ModelExtension` for Thinking Machines Inkling-2-Mini looped MoE."""
 
   model_types = modeling_inkling2_loop_static.SUPPORTED_MODEL_TYPES
+  extra_kwargs_keys = ("vision_image_size",)
   is_causal_text_model = True
   checkpoint_key_prefixes = ("model.llm.", "model.language_model.")
 
@@ -264,12 +397,18 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
       task: Any = None,
       target: str = "cpu_gpu",
   ) -> extension_lib.ExportDefaults:
-    del config_dict, task
+    task_val = getattr(task, "value", task)
+    has_vision = isinstance(config_dict.get("vision_config"), Mapping)
+    is_vlm = has_vision and task_val in (
+        None,
+        "auto",
+        "image_text_to_text",
+        "multimodal_lm",
+    )
     is_npu = str(target or "").startswith("npu")
     export_kwargs: dict[str, Any] = {
         "use_v2": True,
         "use_jinja_template": True,
-        "litert_lm_llm_metadata_override": "inkling2",
         "cache_length": 4096,
         "apply_gpu_composites": True,
         "use_sdpa_composite": False,
@@ -279,6 +418,9 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
         "enable_gpu_dynamic_cache": False,
         "externalize_moe_weights": False,
     }
+    if is_vlm and has_vision:
+      export_kwargs["export_vision_encoder"] = True
+      export_kwargs["externalize_embedder"] = True
     if not is_npu:
       default_recipe = os.path.join(
           os.path.dirname(os.path.abspath(__file__)),
@@ -292,8 +434,13 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
             " ensure package_data includes `recipes/*.json`."
         )
       export_kwargs["quantization_recipe"] = default_recipe
+    resolved_task = (
+        extension_lib.ExportTask.IMAGE_TEXT_TO_TEXT
+        if (is_vlm and has_vision)
+        else extension_lib.ExportTask.TEXT_GENERATION
+    )
     return extension_lib.ExportDefaults(
-        task=extension_lib.ExportTask.TEXT_GENERATION,
+        task=resolved_task,
         export_kwargs=export_kwargs,
     )
 
@@ -332,6 +479,10 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
           image_token_id=int(raw.get("image_token_id", 200054)),
           eos_token_id=raw.get("eos_token_id", text_cfg.eos_token_id),
       )
+      if cfg.vision_config is not None:
+        modeling_inkling2_vision_static.register_text_vision_config(
+            text_cfg, cfg.vision_config
+        )
       setattr(cfg, "model_type", orig_model_type)
       return cfg
 
@@ -407,6 +558,8 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
         )
 
     export_config.cache_implementation = "Inkling2LoopLiteRTLMCache"
+    if getattr(export_config, "export_vision_encoder", False):
+      export_config.externalize_embedder = True
     if getattr(export_config, "pad_token_id", None) is None:
       pad_id = getattr(text_cfg, "pad_token_id", None)
       export_config.pad_token_id = 0 if pad_id is None else int(pad_id)
@@ -418,8 +571,33 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
       model_config: transformers.PretrainedConfig,
       export_config: Any,
   ) -> Any | None:
-    del task, model_config, export_config
+    task_val = getattr(task, "value", task)
+    export_vision = bool(
+        getattr(export_config, "export_vision_encoder", False)
+        or task_val in ("image_text_to_text", "multimodal_lm")
+    )
+    if export_vision and getattr(model_config, "vision_config", None):
+      return (
+          modeling_inkling2_vision_static.Inkling2LoopStaticForConditionalGeneration
+      )
     return modeling_inkling2_loop_static.Inkling2LoopStaticForCausalLM
+
+  def get_vision_exportables(
+      self,
+      model_config: transformers.PretrainedConfig,
+      export_config: Any = None,
+  ) -> extension_lib.VisionExportablesSpec:
+    """Returns static `rank <= 4` vision encoder and 2x2 merger adapter."""
+    del model_config, export_config
+    return extension_lib.VisionExportablesSpec(
+        encoder_cls=(
+            inkling2_vision_exportable.LiteRTExportableModuleForInkling2VisionEncoder
+        ),
+        adapter_cls=(
+            inkling2_vision_exportable.LiteRTExportableModuleForInkling2VisionAdapter
+        ),
+        eoi_cls=None,
+    )
 
   def get_prefill_decode_exportables(
       self,
@@ -437,12 +615,39 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
         inkling2_exportable.LiteRTExportableModuleForInkling2LoopGenerate,
     )
 
+  def build_llm_metadata(
+      self,
+      source_model_artifacts: Any,
+      export_config: Any,
+      exported_model_artifacts: Any,
+      llm_metadata: Any,
+  ) -> Any:
+    """Customizes `LlmMetadata` from canonical Inkling-2 config and vision."""
+    return inkling2_metadata.build_inkling2_loop_llm_metadata(
+        source_model_artifacts,
+        export_config,
+        exported_model_artifacts,
+        llm_metadata,
+    )
+
   def get_executor_metadata_builder(
       self,
       model_config: transformers.PretrainedConfig,
   ) -> Callable[..., Any]:
     del model_config
     return inkling2_metadata.build_inkling2_loop_executor_metadata
+
+  def get_llm_model_type_proto(
+      self,
+      model_config: transformers.PretrainedConfig,
+      export_config: Any,
+  ) -> Any:
+    """Populates `GenericModel` metadata even when metadata override is off."""
+    gm = llm_model_type_pb2.GenericModel()
+    inkling2_metadata.populate_inkling2_generic_model(
+        gm, model_config, export_config
+    )
+    return llm_model_type_pb2.LlmModelType(generic_model=gm)
 
   def resolve_checkpoint_tensor(
       self,
@@ -462,6 +667,18 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
     """
     del export_config
     stripped = _strip_wrapper_prefixes(param_name)
+
+    # 0. Vision tower & merger parameters (`model.visual.*` or `visual.*`).
+    vision_tensor = _resolve_vision_tensor(stripped, try_load)
+    if vision_tensor is not None:
+      return vision_tensor
+
+    # Normalize multimodal wrapper prefix `model.language_model.*` -> `model.*`
+    # so all text backbone resolution rules apply identically to both
+    # `Inkling2LoopStaticForCausalLM` and
+    # `Inkling2LoopStaticForConditionalGeneration`.
+    if stripped.startswith("model.language_model."):
+      stripped = "model." + stripped.removeprefix("model.language_model.")
 
     text_cfg = (
         modeling_inkling2_loop_static.unwrap_config(model_config)

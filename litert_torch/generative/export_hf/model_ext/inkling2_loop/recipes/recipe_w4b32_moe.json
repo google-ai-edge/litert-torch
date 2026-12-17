@@ -35,7 +35,7 @@
   }
  },
  {
-  "regex": "(Inkling2LoopTopKRouter|Inkling2LoopRelativePositionBias|Inkling2LoopBlockAttentionResidual|Inkling2LoopMessageAttentionResidual)",
+  "regex": "(Inkling2LoopTopKRouter|Inkling2LoopRelativePositionBias|Inkling2LoopBlockAttentionResidual|Inkling2LoopMessageAttentionResidual|Inkling2StaticVisionPosEmbed)",
   "operation": "FULLY_CONNECTED",
   "algorithm_key": "no_quantize"
  }

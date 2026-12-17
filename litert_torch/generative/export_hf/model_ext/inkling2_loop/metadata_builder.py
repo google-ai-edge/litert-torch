@@ -12,11 +12,157 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""LiteRT-LM `ExecutorMetadata` builder for Inkling-2-Mini."""
+"""LiteRT-LM `LlmMetadata` and `ExecutorMetadata` builders for Inkling-2-Mini."""
 
+import os
 from typing import Any
 
+from google.protobuf import text_format
+from litert_torch.generative.export_hf.model_ext.inkling2_loop import modeling_inkling2_vision_static
+from litert_torch.generative.export_hf.model_ext.inkling2_loop import vision_exportable
+
 from litert_lm_builder.runtime.proto import executor_metadata_pb2
+from litert_lm_builder.runtime.proto import llm_metadata_pb2
+from litert_lm_builder.runtime.proto import llm_model_type_pb2
+
+# Submitted LiteRT-LM Inkling-2 metadata (template, tool-call parser config,
+# thought channel, and stop/pad tokens) reused verbatim by exported bundles.
+CANONICAL_INKLING2_METADATA = (
+    "third_party/odml/litert_lm/models/inkling2/LlmMetadataProto.pbtext"
+)
+
+
+def load_canonical_inkling2_llm_metadata() -> (
+    llm_metadata_pb2.LlmMetadata | None
+):
+  """Parses the submitted Inkling-2 `LlmMetadataProto.pbtext`, if available."""
+  # This file is 7 directories below the repo root; the pbtext is a runfiles
+  # data dependency at `<repo root>/CANONICAL_INKLING2_METADATA`.
+  repo_root = os.path.abspath(
+      os.path.join(os.path.dirname(os.path.abspath(__file__)), *[".."] * 7)
+  )
+  path = os.path.join(repo_root, CANONICAL_INKLING2_METADATA)
+  if not os.path.exists(path):
+    return None
+  with open(path, "rt") as f:
+    return text_format.Parse(
+        f.read(), llm_metadata_pb2.LlmMetadata(), allow_unknown_field=True
+    )
+
+
+def populate_inkling2_generic_model(
+    gm: Any,
+    model_config: Any,
+    export_config: Any,
+) -> Any:
+  """Populates or clears `GenericModel` vision fields for Inkling-2-Mini."""
+  field_names = gm.DESCRIPTOR.fields_by_name
+  if not getattr(export_config, "export_vision_encoder", False):
+    gm.image_enabled = False
+    for clear_field in (
+        "delimiter_regex",
+        "image_token_regex",
+        "patch_width",
+        "patch_height",
+        "max_num_patches",
+        "pooling_kernel_size",
+        "add_image_end",
+        "emit_positions",
+        "merge_patches",
+        "normalization_mean",
+        "normalization_std",
+        "normalization_rescale_factor",
+    ):
+      if clear_field in field_names:
+        gm.ClearField(clear_field)
+    return gm
+
+  vision_cfg = modeling_inkling2_vision_static.Inkling2VisionConfig.from_any(
+      model_config
+  )
+  extra = getattr(export_config, "extra_kwargs", None) or {}
+  _, _, max_num_patches, _ = vision_exportable.resolve_vision_image_size(
+      model_config, extra.get("vision_image_size")
+  )
+  gm.image_enabled = True
+  gm.delimiter_regex = r"(<\|unused_200054\|>)"
+  gm.image_token_regex = r"(<\|unused_200054\|>)"
+  gm.patch_width = vision_cfg.patch_size
+  gm.patch_height = vision_cfg.patch_size
+  gm.max_num_patches = max_num_patches
+  gm.pooling_kernel_size = vision_cfg.spatial_merge_size
+  gm.add_image_end = False
+  # Populate fields introduced in newer LiteRT-LM protos when available.
+  if "emit_positions" in field_names:
+    setattr(gm, "emit_positions", True)
+  if "merge_patches" in field_names:
+    setattr(gm, "merge_patches", True)
+  if "normalization_mean" in field_names:
+    gm.ClearField("normalization_mean")
+    getattr(gm, "normalization_mean").extend([0.5, 0.5, 0.5])
+  if "normalization_std" in field_names:
+    gm.ClearField("normalization_std")
+    getattr(gm, "normalization_std").extend([0.5, 0.5, 0.5])
+  if "normalization_rescale_factor" in field_names:
+    setattr(gm, "normalization_rescale_factor", 1.0 / 255.0)
+  return gm
+
+
+def build_inkling2_loop_llm_metadata(
+    source_model_artifacts: Any,
+    export_config: Any,
+    exported_model_artifacts: Any,
+    llm_metadata: llm_metadata_pb2.LlmMetadata | Any,
+) -> Any:
+  """Populates Inkling-2-Mini `LlmMetadata` from canonical config and vision."""
+  del exported_model_artifacts
+  max_num_tokens = (
+      getattr(export_config, "llm_metadata_max_num_tokens_override", None)
+      or getattr(export_config, "cache_length", None)
+      or llm_metadata.max_num_tokens
+  )
+  keep_template = bool(
+      getattr(export_config, "jinja_chat_template_override", None)
+  )
+  saved_template = llm_metadata.jinja_prompt_template if keep_template else None
+
+  override = (
+      str(getattr(export_config, "litert_lm_llm_metadata_override", "") or "")
+      .strip()
+      .lower()
+  )
+  # `export._resolve_plan` normalizes `litert_lm_llm_metadata_override="none"`
+  # into `None` and sets `use_jinja_template=False`; honor both signals so
+  # callers opting out of canonical metadata keep synthesized templates/tokens.
+  use_canonical = bool(getattr(export_config, "use_jinja_template", True)) and (
+      override != "none"
+  )
+  if use_canonical:
+    canonical = load_canonical_inkling2_llm_metadata()
+    if canonical is not None:
+      llm_metadata.CopyFrom(canonical)
+      if keep_template and saved_template is not None:
+        llm_metadata.jinja_prompt_template = saved_template
+
+  if max_num_tokens:
+    llm_metadata.max_num_tokens = int(max_num_tokens)
+
+  model_cfg = getattr(source_model_artifacts, "model_config", None)
+  if model_cfg is None:
+    model_cfg = getattr(
+        getattr(source_model_artifacts, "model", None), "config", None
+    )
+  if model_cfg is not None:
+    if not llm_metadata.llm_model_type.HasField("generic_model"):
+      llm_metadata.llm_model_type.generic_model.CopyFrom(
+          llm_model_type_pb2.GenericModel()
+      )
+    populate_inkling2_generic_model(
+        llm_metadata.llm_model_type.generic_model,
+        model_cfg,
+        export_config,
+    )
+  return llm_metadata
 
 
 def build_inkling2_loop_executor_metadata(
