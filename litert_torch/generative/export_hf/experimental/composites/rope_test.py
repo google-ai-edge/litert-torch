@@ -48,6 +48,45 @@ class RopeTest(googletest.TestCase):
     self.assertEqual(actual.shape, expected.shape)
     self.assertTrue(torch.allclose(actual, expected, rtol=1e-5, atol=1e-5))
 
+  def test_partial_rope_dynamic_positions_avoids_fills_and_matches_static(self):
+    batch_size = 1
+    num_heads = 4
+    seq_len = 6
+    head_dim = 16
+    base = 10000.0
+    proportion = 0.25
+
+    class _RopeModule(torch.nn.Module):
+
+      def forward(self, x, position):
+        return rope.apply_mldrift_compatible_rope(
+            x, position, base=base, head_dim=head_dim, proportion=proportion
+        )
+
+    module = _RopeModule().eval()
+    x = torch.randn(batch_size, num_heads, seq_len, head_dim)
+    position = torch.arange(seq_len)
+    seq_dim = torch.export.Dim("seq_len", min=1, max=32)
+
+    exported = torch.export.export(
+        module,
+        (x, position),
+        dynamic_shapes=({2: seq_dim}, {0: seq_dim}),
+    )
+
+    targets = [
+        str(node.target)
+        for node in exported.graph.nodes
+        if node.op == "call_function"
+    ]
+    self.assertEmpty([t for t in targets if "full" in t or "_like" in t])
+    for length in (1, 2, 6):
+      x_i = torch.randn(batch_size, num_heads, length, head_dim)
+      pos_i = torch.arange(length)
+      torch.testing.assert_close(
+          exported.module()(x_i, pos_i), module(x_i, pos_i)
+      )
+
 
 if __name__ == "__main__":
   googletest.main()

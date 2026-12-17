@@ -55,12 +55,24 @@ def apply_mldrift_compatible_rope(
   )
   if proportion < 1.0 and cos is not None:
     rotary_dim = int(proportion * (head_dim_size // 2))
-    cos = torch.cat(
-        [cos[..., :rotary_dim], torch.ones_like(cos[..., rotary_dim:])], dim=-1
-    )
-    sin = torch.cat(
-        [sin[..., :rotary_dim], torch.zeros_like(sin[..., rotary_dim:])], dim=-1
-    )
+    if isinstance(pos.shape[0], int):
+      cos = torch.cat(
+          [cos[..., :rotary_dim], torch.ones_like(cos[..., rotary_dim:])],
+          dim=-1,
+      )
+      sin = torch.cat(
+          [sin[..., :rotary_dim], torch.zeros_like(sin[..., rotary_dim:])],
+          dim=-1,
+      )
+    else:
+      # With a dynamic number of positions, multiply by a constant 0/1 mask
+      # over the frequency axis instead of emitting runtime-shape fills.
+      keep = (
+          torch.arange(cos.shape[-1], dtype=torch.float32, device=cos.device)
+          < rotary_dim
+      ).to(cos.dtype)
+      cos = cos * keep + (1.0 - keep)
+      sin = sin * keep
   if cos is not None and cos.ndim == 3:
     cos = cos.unsqueeze(2)
     sin = sin.unsqueeze(2)
