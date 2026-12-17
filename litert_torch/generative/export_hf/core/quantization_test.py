@@ -14,6 +14,7 @@
 # ==============================================================================
 """Tests for quantization recipes and utilities."""
 
+import json
 import os
 import tempfile
 from unittest import mock
@@ -514,33 +515,153 @@ class QuantizationTest(parameterized.TestCase):
     self.assertTrue(os.path.exists(pass2_path))
     self.assertGreater(os.path.getsize(pass2_path), 0)
 
-  def test_fold_embedding_dequantize_weight_only_wi8(self):
+  def test_enable_direct_embedding_lookup_recipe_rules(self):
+    for bits, wo_fn in (
+        (8, recipe_lib.weight_only_wi8_afp32),
+        (4, recipe_lib.weight_only_wi4_afp32),
+    ):
+      updated = quantization._enable_direct_embedding_lookup(wo_fn())
+      rp_manager = recipe_manager.RecipeManager()
+      rp_manager.load_quantization_recipe(updated)
+
+      _, emb_cfg = rp_manager.get_quantization_configs(
+          _TFLOpName.EMBEDDING_LOOKUP, "embed_tokens"
+      )
+      self.assertFalse(emb_cfg.explicit_dequantize)
+      self.assertEqual(
+          emb_cfg.compute_precision, qtyping.ComputePrecision.INTEGER
+      )
+      self.assertIsNotNone(emb_cfg.weight_tensor_config)
+      assert emb_cfg.weight_tensor_config is not None
+      self.assertEqual(emb_cfg.weight_tensor_config.num_bits, bits)
+
+      # Non-embedding ops keep weight-only float compute.
+      _, fc_cfg = rp_manager.get_quantization_configs(
+          _TFLOpName.FULLY_CONNECTED, "lm_head"
+      )
+      self.assertTrue(fc_cfg.explicit_dequantize)
+      self.assertEqual(fc_cfg.compute_precision, qtyping.ComputePrecision.FLOAT)
+
+    # Dynamic recipes are left unchanged.
+    dyn = recipe_lib.dynamic_wi8_afp32()
+    self.assertEqual(quantization._enable_direct_embedding_lookup(dyn), dyn)
+
+    # Explicit EMBEDDING_LOOKUP overrides on the same regex are preserved.
+    explicit_emb = recipe_lib.weight_only_wi8_afp32() + (
+        recipe_lib.dynamic_wi4c_afp32(
+            operation_name=_TFLOpName.EMBEDDING_LOOKUP
+        )
+    )
+    updated_explicit = quantization._enable_direct_embedding_lookup(
+        explicit_emb
+    )
+    self.assertEqual(updated_explicit, explicit_emb)
+
+    # Later NO_QUANTIZE rules keep precedence over the inserted override.
+    no_quant_mgr = recipe_manager.RecipeManager()
+    no_quant_mgr.load_quantization_recipe(recipe_lib.weight_only_wi8_afp32())
+    no_quant_mgr.add_quantization_config(
+        regex="skip_emb",
+        operation_name=_TFLOpName.ALL_SUPPORTED,
+        algorithm_key=recipe_lib.AlgorithmName.NO_QUANTIZE,
+    )
+    updated_nq = quantization._enable_direct_embedding_lookup(
+        no_quant_mgr.get_quantization_recipe()
+    )
+    nq_mgr = recipe_manager.RecipeManager()
+    nq_mgr.load_quantization_recipe(updated_nq)
+    algo, _ = nq_mgr.get_quantization_configs(
+        _TFLOpName.EMBEDDING_LOOKUP, "skip_emb"
+    )
+    self.assertEqual(algo, recipe_lib.AlgorithmName.NO_QUANTIZE)
+
+    # Unsupported configs (e.g. asymmetric weight-only) are skipped cleanly.
+    asym_recipe = [{
+        "regex": ".*",
+        "operation": "*",
+        "algorithm_key": recipe_lib.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+        "op_config": {
+            "weight_tensor_config": {
+                "num_bits": 8,
+                "symmetric": False,
+                "granularity": "CHANNELWISE",
+                "dtype": "INT",
+            },
+            "compute_precision": "FLOAT",
+            "explicit_dequantize": True,
+        },
+    }]
+    self.assertEqual(
+        quantization._enable_direct_embedding_lookup(asym_recipe), asym_recipe
+    )
+
+  @parameterized.named_parameters(
+      ("weight_only_wi8", "weight_only_wi8_afp32"),
+      ("weight_only_wi4", "weight_only_wi4_afp32"),
+  )
+  def test_direct_embedding_lookup_weight_only_offset_buffers_bit_exact(
+      self, recipe_name
+  ):
     from ai_edge_litert import interpreter as interpreter_lib
     from ai_edge_litert import schema_py_generated as schema_fb
     from ai_edge_litert.tools import flatbuffer_utils
+    from ai_edge_litert.tools import mmap_utils
     import numpy as np
 
-    class _TinyEmbedder(torch.nn.Module):
+    class _OffsetBufferEmbedder(torch.nn.Module):
 
       def __init__(self):
         super().__init__()
-        self.embed = torch.nn.Embedding(32, 16)
+        # 8192 x 128 => 1 MiB in int8 and 512 KiB in int4, both exceeding
+        # litert_quantizer's 256 KiB offset-buffer serialization threshold.
+        self.embed = torch.nn.Embedding(8192, 128)
 
       def forward(self, ids):
         return self.embed(ids)
 
     torch.manual_seed(7)
-    module = _TinyEmbedder().eval()
-    sample_ids = torch.tensor([[1, 5, 12, 31]], dtype=torch.int32)
+    module = _OffsetBufferEmbedder().eval()
+    sample_ids = torch.tensor([[1, 5, 1024, 8191]], dtype=torch.int32)
     edge_model = litert_torch.convert(module, (sample_ids,))
-    float_path = os.path.join(
-        self.create_tempdir().full_path, "tiny_embedder.tflite"
-    )
-    edge_model.export(float_path)
+    tmpdir = self.create_tempdir().full_path
+    float_wo_path = os.path.join(tmpdir, f"emb_wo_{recipe_name}.tflite")
+    float_direct_path = os.path.join(tmpdir, f"emb_direct_{recipe_name}.tflite")
+    edge_model.export(float_wo_path)
+    edge_model.export(float_direct_path)
 
-    quant_path = quantization.quantize_model(
-        float_path, "weight_only_wi8_afp32"
+    wo_path = quantization.quantize_model(float_wo_path, recipe_name)
+    direct_path = quantization.quantize_model(
+        float_direct_path, recipe_name, direct_embedding_lookup=True
     )
+
+    # Confirm the quantized model actually uses offset buffers (>= 256 KiB).
+    raw_fb = flatbuffer_utils.convert_bytearray_to_object(
+        mmap_utils.get_file_contents(direct_path)
+    )
+    self.assertTrue(any(b.offset > 0 for b in raw_fb.buffers))
+
+    fb = flatbuffer_utils.read_model(direct_path)
+    op_codes = [
+        flatbuffer_utils.get_builtin_code_from_operator_code(
+            fb.operatorCodes[op.opcodeIndex]
+        )
+        for sg in fb.subgraphs
+        for op in sg.operators
+    ]
+    self.assertNotIn(schema_fb.BuiltinOperator.DEQUANTIZE, op_codes)
+    self.assertIn(schema_fb.BuiltinOperator.EMBEDDING_LOOKUP, op_codes)
+    # No unused DEQUANTIZE operatorCode or orphaned *_dequant tensor.
+    all_opcode_ids = [
+        flatbuffer_utils.get_builtin_code_from_operator_code(oc)
+        for oc in fb.operatorCodes
+    ]
+    self.assertNotIn(schema_fb.BuiltinOperator.DEQUANTIZE, all_opcode_ids)
+    tensor_names = [
+        t.name.decode() if isinstance(t.name, bytes) else (t.name or "")
+        for sg in fb.subgraphs
+        for t in sg.tensors
+    ]
+    self.assertFalse(any(name.endswith("_dequant") for name in tensor_names))
 
     def _run_tflite(path, ids_np):
       interp = interpreter_lib.Interpreter(model_path=path)
@@ -552,25 +673,133 @@ class QuantizationTest(parameterized.TestCase):
       return interp.get_tensor(out_det["index"]).copy()
 
     ids_np = sample_ids.numpy()
-    before_out = _run_tflite(quant_path, ids_np)
+    wo_out = _run_tflite(wo_path, ids_np)
+    direct_out = _run_tflite(direct_path, ids_np)
+    np.testing.assert_array_equal(direct_out, wo_out)
 
-    dropped = quantization.fold_embedding_dequantize(quant_path)
-    self.assertEqual(dropped, 1)
+  def test_direct_embedding_lookup_shared_weight_with_fully_connected(self):
+    from ai_edge_litert import interpreter as interpreter_lib
+    from ai_edge_litert import schema_py_generated as schema_fb
+    from ai_edge_litert.tools import flatbuffer_utils
+    import numpy as np
 
-    fb = flatbuffer_utils.read_model(quant_path)
-    op_codes = [
-        fb.operatorCodes[op.opcodeIndex].builtinCode
-        for sg in fb.subgraphs
+    class _SharedTableModel(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.embed = torch.nn.Embedding(64, 32)
+
+      def forward(self, ids):
+        x = self.embed(ids)
+        return torch.nn.functional.linear(x, self.embed.weight)
+
+    torch.manual_seed(7)
+    module = _SharedTableModel().eval()
+    sample_ids = torch.tensor([[1, 5, 12, 63]], dtype=torch.int32)
+    edge_model = litert_torch.convert(module, (sample_ids,))
+    tmpdir = self.create_tempdir().full_path
+    fp32_wo = os.path.join(tmpdir, "shared_wo.tflite")
+    fp32_dir = os.path.join(tmpdir, "shared_dir.tflite")
+    edge_model.export(fp32_wo)
+    edge_model.export(fp32_dir)
+
+    wo_path = quantization.quantize_model(fp32_wo, "weight_only_wi8_afp32")
+    direct_path = quantization.quantize_model(
+        fp32_dir, "weight_only_wi8_afp32", direct_embedding_lookup=True
+    )
+
+    fb = flatbuffer_utils.read_model(direct_path)
+    sg = fb.subgraphs[0]
+    emb_ops = [
+        op
         for op in sg.operators
+        if flatbuffer_utils.get_builtin_code_from_operator_code(
+            fb.operatorCodes[op.opcodeIndex]
+        )
+        == schema_fb.BuiltinOperator.EMBEDDING_LOOKUP
     ]
-    self.assertNotIn(schema_fb.BuiltinOperator.DEQUANTIZE, op_codes)
-    self.assertIn(schema_fb.BuiltinOperator.EMBEDDING_LOOKUP, op_codes)
+    self.assertLen(emb_ops, 1)
+    # EMBEDDING_LOOKUP reads the quantized INT8 table directly.
+    self.assertEqual(
+        sg.tensors[emb_ops[0].inputs[1]].type, schema_fb.TensorType.INT8
+    )
 
-    after_out = _run_tflite(quant_path, ids_np)
-    np.testing.assert_allclose(after_out, before_out, rtol=1e-5, atol=1e-5)
+    def _run(path):
+      interp = interpreter_lib.Interpreter(model_path=path)
+      interp.allocate_tensors()
+      interp.set_tensor(
+          interp.get_input_details()[0]["index"], sample_ids.numpy()
+      )
+      interp.invoke()
+      return interp.get_tensor(interp.get_output_details()[0]["index"]).copy()
 
-    # Idempotent when called again.
-    self.assertEqual(quantization.fold_embedding_dequantize(quant_path), 0)
+    np.testing.assert_array_equal(_run(direct_path), _run(wo_path))
+
+  def test_direct_embedding_lookup_custom_json_recipe(self):
+    from ai_edge_litert import schema_py_generated as schema_fb
+    from ai_edge_litert.tools import flatbuffer_utils
+
+    class _TinyEmbedder(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.embed = torch.nn.Embedding(32, 16)
+
+      def forward(self, ids):
+        return self.embed(ids)
+
+    torch.manual_seed(7)
+    edge_model = litert_torch.convert(
+        _TinyEmbedder().eval(), (torch.tensor([[1, 2]], dtype=torch.int32),)
+    )
+    tmpdir = self.create_tempdir().full_path
+    fp32_wildcard = os.path.join(tmpdir, "wild.tflite")
+    fp32_explicit = os.path.join(tmpdir, "explicit.tflite")
+    edge_model.export(fp32_wildcard)
+    edge_model.export(fp32_explicit)
+
+    wildcard_json = os.path.join(tmpdir, "wildcard.json")
+    with open(wildcard_json, "w") as f:
+      json.dump(recipe_lib.weight_only_wi8_afp32(), f)
+
+    explicit_json = os.path.join(tmpdir, "explicit.json")
+    explicit_recipe = recipe_lib.weight_only_wi8_afp32() + [{
+        "regex": ".*",
+        "operation": "EMBEDDING_LOOKUP",
+        "algorithm_key": "min_max_uniform_quantize",
+        "op_config": {
+            "weight_tensor_config": {
+                "num_bits": 8,
+                "symmetric": True,
+                "granularity": "CHANNELWISE",
+                "dtype": "INT",
+            },
+            "compute_precision": "FLOAT",
+            "explicit_dequantize": True,
+        },
+    }]
+    with open(explicit_json, "w") as f:
+      json.dump(explicit_recipe, f)
+
+    wild_q = quantization.quantize_model(
+        fp32_wildcard, wildcard_json, direct_embedding_lookup=True
+    )
+    exp_q = quantization.quantize_model(
+        fp32_explicit, explicit_json, direct_embedding_lookup=True
+    )
+
+    def _op_codes(path):
+      fb = flatbuffer_utils.read_model(path)
+      return [
+          flatbuffer_utils.get_builtin_code_from_operator_code(
+              fb.operatorCodes[op.opcodeIndex]
+          )
+          for sg in fb.subgraphs
+          for op in sg.operators
+      ]
+
+    self.assertNotIn(schema_fb.BuiltinOperator.DEQUANTIZE, _op_codes(wild_q))
+    self.assertIn(schema_fb.BuiltinOperator.DEQUANTIZE, _op_codes(exp_q))
 
 
 if __name__ == "__main__":

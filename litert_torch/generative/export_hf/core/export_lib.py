@@ -974,6 +974,7 @@ def _quantize_and_cleanup(
     quantization_recipe: str | None,
     *,
     keep_temporary_files: bool,
+    direct_embedding_lookup: bool = False,
 ) -> str:
   """Applies each comma-separated recipe in `quantization_recipe` in order.
 
@@ -982,6 +983,9 @@ def _quantize_and_cleanup(
     quantization_recipe: Comma-separated quantization recipes, or `None`.
     keep_temporary_files: If False, deletes each input `.tflite` once its
       quantized version is written, so only the final model stays on disk.
+    direct_embedding_lookup: If True, overrides wildcard weight-only rules so
+      `EMBEDDING_LOOKUP` reads symmetric quantized tables directly instead of
+      inserting a `DEQUANTIZE` op.
 
   Returns:
     Path of the final (possibly unchanged) TFLite model.
@@ -990,6 +994,7 @@ def _quantize_and_cleanup(
       model_path,
       quantization_recipe,
       keep_temporary_files=keep_temporary_files,
+      direct_embedding_lookup=direct_embedding_lookup,
   )
 
 
@@ -1284,9 +1289,8 @@ def export_embedder_model(
       model_path,
       quantization_recipe,
       keep_temporary_files=export_config.keep_temporary_files,
+      direct_embedding_lookup=True,
   )
-  if not quantization.is_quant_disabled(quantization_recipe):
-    quantization.fold_embedding_dequantize(model_path)
   return dataclasses.replace(
       exported_model_artifacts,
       embedder_model_path=model_path,
@@ -1867,6 +1871,7 @@ def export_additional_models_impl(
       model_path,
       quantization_recipe,
       keep_temporary_files=export_config.keep_temporary_files,
+      direct_embedding_lookup=(name == 'per_layer_embedder'),
   )
   additional_models = exported_model_artifacts.additional_model_paths or {}
   additional_models[name] = model_path
