@@ -25,7 +25,8 @@ the gated norm is grouped. The MLP and MoE layers keep no state and get a
 the forward is bound to the mixer instances of the loaded model rather than
 swapped on the module attribute. In transformers 5.16.1 the block calls the
 mixer without the keyword arguments of the model call, so the prefill
-`valid_mask` reaches the mixer through the hooks of `patch_mamba2_mixers`.
+`valid_mask` reaches the mixer through the hooks of `patch_mamba2_mixers`. The
+mask is computed from the positions of the chunk; see `_mark_pads_by_position`.
 
 `NemotronHTopkRouter` selects the experts of a token with `torch.topk`, which
 Converter V2 lowers to a `stablehlo.sort` that the flatbuffer exporter rejects.
@@ -176,6 +177,45 @@ def _patch_topk_routers(model: torch.nn.Module):
       del router.forward
 
 
+@contextlib.contextmanager
+def _mark_pads_by_position(model: torch.nn.Module):
+  """Marks the pads of a prefill chunk by their positions.
+
+  The export marks the positions that hold the pad token as pads. The pad token
+  of the Nemotron tokenizers is `<|im_end|>`, which also ends every turn of a
+  prompt, so the Mamba2 layers would skip those tokens. The runtime gives every
+  pad the position 0, so a position is real when it is the first of the chunk
+  or greater than the position before it.
+
+  Args:
+    model: The model to patch.
+
+  Yields:
+    None.
+  """
+
+  def replace_valid_mask(module, args, kwargs):
+    del module
+    position_ids = kwargs.get("position_ids")
+    if kwargs.get("valid_mask") is None or position_ids is None:
+      return None
+    first = torch.ones_like(position_ids[:, :1], dtype=torch.bool)
+    increasing = position_ids[:, 1:] > position_ids[:, :-1]
+    valid_mask = torch.cat([first, increasing], dim=1)
+    return args, {**kwargs, "valid_mask": valid_mask}
+
+  base_model = getattr(model, "base_model", model)
+  # Prepended, so that it runs before the hook of `patch_mamba2_mixers` that
+  # keeps the mask of the call for the mixers.
+  handle = base_model.register_forward_pre_hook(
+      replace_valid_mask, with_kwargs=True, prepend=True
+  )
+  try:
+    yield
+  finally:
+    handle.remove()
+
+
 @patches_lib.register_model_patch(["nemotron_h"])
 @contextlib.contextmanager
 def patch_nemotron_h_model(model: torch.nn.Module, export_config: Any):
@@ -188,6 +228,7 @@ def patch_nemotron_h_model(model: torch.nn.Module, export_config: Any):
       granitemoehybrid_patch.patch_mamba2_mixers(
           model, modeling_nemotron_h.NemotronHMamba2Mixer
       ) as mixers,
+      _mark_pads_by_position(model),
       _patch_topk_routers(model) as routers,
   ):
     print(

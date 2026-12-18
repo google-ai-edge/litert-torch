@@ -273,14 +273,19 @@ class PatchTest(parameterized.TestCase):
       ("two_chunks_padded", 13, 24),
       ("one_group", 11, 16, 1),
       ("group_per_head", 11, 16, 8),
+      ("pad_token_in_prompt", 11, 16, 2, True),
   )
   def test_prefill_and_decode_match_transformers(
-      self, prompt_len, prefill_len, n_groups=2
+      self, prompt_len, prefill_len, n_groups=2, pad_token_in_prompt=False
   ):
     num_decode = 4
     model = _get_model(n_groups)
     config = model.config
     ids = torch.randint(1, config.vocab_size, (1, prompt_len + num_decode))
+    if pad_token_in_prompt:
+      # The pad token of the Nemotron tokenizers, `<|im_end|>`, also ends every
+      # turn of a prompt.
+      ids[0, 3] = config.pad_token_id
     with torch.no_grad():
       expected = model(input_ids=ids).logits[0]
 
