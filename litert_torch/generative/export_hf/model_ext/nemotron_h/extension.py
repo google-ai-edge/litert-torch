@@ -31,3 +31,6 @@ class NemotronHExtension(extension_lib.ModelExtension):
   """Built-in extension for NemotronH hybrid Mamba2, MLP and attention LLMs."""
 
   model_types = ('nemotron_h',)
+  # NemotronH checkpoints name the base model `backbone`, and
+  # `NemotronHForCausalLM` names it `model`.
+  checkpoint_key_prefixes = ('backbone.',)

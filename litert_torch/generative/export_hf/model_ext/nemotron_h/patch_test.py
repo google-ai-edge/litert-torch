@@ -339,6 +339,57 @@ class PatchTest(parameterized.TestCase):
       self.assertNotIn("forward", vars(mixer))
 
   @parameterized.named_parameters(
+      ("normalized", True),
+      ("not_normalized", False),
+  )
+  def test_router_forward_matches_transformers(self, norm_topk_prob):
+    config = _get_config()
+    config.norm_topk_prob = norm_topk_prob
+    config.routed_scaling_factor = 2.5
+    router = modeling_nemotron_h.NemotronHTopkRouter(config)
+    with torch.no_grad():
+      router.weight.normal_(std=0.1)
+      router.e_score_correction_bias.uniform_(-0.2, 0.2)
+      hidden_states = torch.randn(2, 5, 64)
+      expected_logits, expected_weights, expected_index = router(hidden_states)
+      logits, weights, index = patch.topk_router_forward(router, hidden_states)
+
+    torch.testing.assert_close(logits, expected_logits)
+    self.assertEqual(index.dtype, torch.int32)
+    self.assertEqual(index.shape, (10, 2))
+    # transformers does not order the experts of a token, so the weights are
+    # compared by expert.
+    torch.testing.assert_close(
+        torch.zeros(10, 4).scatter_(1, index.long(), weights),
+        torch.zeros(10, 4).scatter_(1, expected_index, expected_weights),
+    )
+
+  def test_patch_binds_the_routers(self):
+    model = _get_model()
+    routers = [
+        m
+        for m in model.modules()
+        if isinstance(m, modeling_nemotron_h.NemotronHTopkRouter)
+    ]
+    self.assertLen(routers, 1)
+    with patch.patch_nemotron_h_model(model, None):
+      for router in routers:
+        self.assertIs(router.forward.__func__, patch.topk_router_forward)
+    for router in routers:
+      self.assertNotIn("forward", vars(router))
+
+  def test_patch_rejects_routers_with_groups_of_experts(self):
+    config = _get_config()
+    config.n_group = 2
+    model = modeling_nemotron_h.NemotronHForCausalLM(config)
+    with self.assertRaisesRegex(NotImplementedError, "n_group > 1"):
+      with patch.patch_nemotron_h_model(model, None):
+        pass
+    for mixer in model.modules():
+      if isinstance(mixer, _MixerCls):
+        self.assertNotIn("forward", vars(mixer))
+
+  @parameterized.named_parameters(
       ("prefill_padded", 16, 11),
       ("decode", 1, None),
   )

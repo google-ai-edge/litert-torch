@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Patch for NemotronH (Mamba2, MLP and attention layers).
+"""Patch for NemotronH (Mamba2, MLP, MoE and attention layers).
 
 `NemotronHMamba2Mixer` has the attribute names and the forward of the
 GraniteMoeHybrid Mamba2 mixer, so its layers are exported with the same
@@ -26,15 +26,24 @@ the forward is bound to the mixer instances of the loaded model rather than
 swapped on the module attribute. In transformers 5.16.1 the block calls the
 mixer without the keyword arguments of the model call, so the prefill
 `valid_mask` reaches the mixer through the hooks of `patch_mamba2_mixers`.
+
+`NemotronHTopkRouter` selects the experts of a token with `torch.topk`, which
+Converter V2 lowers to a `stablehlo.sort` that the flatbuffer exporter rejects.
+The routers are exported with `topk_router_forward`, which emits a
+`tfl.topk_v2`.
 """
 
 import contextlib
+import types
 from typing import Any
 
+# Registers torch.ops.tfl.* custom ops.
+from litert_torch.backend.torch_tfl import _ops as _
 from litert_torch.generative.export_hf.model_ext import patches as patches_lib
 from litert_torch.generative.export_hf.model_ext.granitemoehybrid import patch as granitemoehybrid_patch
 from litert_torch.generative.layers import normalization
 import torch
+import torch.nn.functional as F
 from transformers.models.nemotron_h import configuration_nemotron_h
 from transformers.models.nemotron_h import modeling_nemotron_h
 
@@ -97,6 +106,76 @@ def nemotron_h_litert_patch():
     modeling_nemotron_h.NemotronHRMSNorm = original_norm
 
 
+def topk_router_forward(
+    self: Any, hidden_states: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Forward of `NemotronHTopkRouter` for export, with a `tfl.topk_v2`.
+
+  The same routing as transformers for a single group of experts
+  (`n_group == 1`), where every expert is a candidate of every token. The
+  experts of a token are ordered by descending score.
+
+  Args:
+    self: The router.
+    hidden_states: Tokens, `[..., hidden_size]`.
+
+  Returns:
+    The router logits `[num_tokens, num_experts]`, and the routing weights and
+    the int32 indices of the experts of each token, `[num_tokens, top_k]`.
+  """
+  hidden_states = hidden_states.view(-1, self.hidden_dim)
+  router_logits = F.linear(
+      hidden_states.type(torch.float32), self.weight.type(torch.float32)
+  )
+  scores = router_logits.sigmoid()
+  scores_for_choice = scores + self.e_score_correction_bias
+  _, top_k_index = torch.ops.tfl.topk_v2(scores_for_choice, self.top_k)
+  # The routing weights are the scores without the correction bias. Indexing
+  # with `top_k_index` is not exportable, so a one-hot mask selects them.
+  expert_ids = torch.arange(
+      self.num_experts, dtype=top_k_index.dtype, device=top_k_index.device
+  )
+  is_expert = top_k_index.unsqueeze(-1) == expert_ids
+  top_k_weights = (is_expert.to(scores.dtype) * scores.unsqueeze(1)).sum(dim=-1)
+  if self.norm_topk_prob:
+    denominator = top_k_weights.sum(dim=-1, keepdim=True) + 1e-20
+    top_k_weights = top_k_weights / denominator
+  top_k_weights = top_k_weights * self.routed_scaling_factor
+  return router_logits, top_k_weights, top_k_index
+
+
+@contextlib.contextmanager
+def _patch_topk_routers(model: torch.nn.Module):
+  """Binds `topk_router_forward` to every MoE router of `model`.
+
+  Args:
+    model: The model to patch.
+
+  Yields:
+    The patched routers.
+
+  Raises:
+    NotImplementedError: If a router has more than one group of experts.
+  """
+  routers = [
+      m
+      for m in model.modules()
+      if isinstance(m, modeling_nemotron_h.NemotronHTopkRouter)
+  ]
+  if any(router.num_group != 1 for router in routers):
+    raise NotImplementedError(
+        "The export of NemotronH MoE routers with more than one group of"
+        " experts (n_group > 1) is not supported."
+    )
+  for router in routers:
+    router.forward = types.MethodType(topk_router_forward, router)
+  try:
+    yield routers
+  finally:
+    for router in routers:
+      del router.forward
+
+
 @patches_lib.register_model_patch(["nemotron_h"])
 @contextlib.contextmanager
 def patch_nemotron_h_model(model: torch.nn.Module, export_config: Any):
@@ -105,11 +184,15 @@ def patch_nemotron_h_model(model: torch.nn.Module, export_config: Any):
   rel = granitemoehybrid_patch.check_mamba2_mixer_forward(
       modeling_nemotron_h.NemotronHMamba2Mixer, _check_config()
   )
-  with granitemoehybrid_patch.patch_mamba2_mixers(
-      model, modeling_nemotron_h.NemotronHMamba2Mixer
-  ) as mixers:
+  with (
+      granitemoehybrid_patch.patch_mamba2_mixers(
+          model, modeling_nemotron_h.NemotronHMamba2Mixer
+      ) as mixers,
+      _patch_topk_routers(model) as routers,
+  ):
     print(
         f"NemotronH model patch applied to {len(mixers)} Mamba2 layers"
-        f" (check vs. transformers: relative max |difference| {rel:.1e})."
+        f" (check vs. transformers: relative max |difference| {rel:.1e}) and"
+        f" {len(routers)} MoE routers."
     )
     yield
