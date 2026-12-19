@@ -72,7 +72,8 @@ def _scaled_dot_product_attention(
   query = query * scale
 
   assert mask is not None, "Mask should not be None!"
-  t = mask.shape[2]
+  q_len = mask.shape[2]
+  k_cur_len = key.shape[k_ts_idx]
 
   if k_ts_idx == 2:
     bmm_fn = bmm_lib.bmm_4d
@@ -99,7 +100,7 @@ def _scaled_dot_product_attention(
         value_past,
         value,
         mask,
-        t,
+        q_len,
         bmm_fn,
         bmm_v_fn,
         k_ts_idx,
@@ -113,7 +114,7 @@ def _scaled_dot_product_attention(
   logits = torch.cat([logits0, logits1], dim=-1)
 
   _, _, gt, _ = logits.shape
-  g = gt // t
+  g = gt // q_len
   if softcap is not None:
     logits = torch.tanh(logits / softcap)
     logits = logits * softcap
@@ -126,7 +127,7 @@ def _scaled_dot_product_attention(
 
   padded_logits = logits + mask
   probs = F.softmax(padded_logits, dim=-1).type_as(key)
-  probs0, probs1 = probs[..., :-t], probs[..., -t:]
+  probs0, probs1 = probs[..., :-k_cur_len], probs[..., -k_cur_len:]
 
   encoded0 = bmm_v_fn(probs0, value_past)
   encoded1 = bmm_v_fn(probs1, value)
@@ -277,6 +278,7 @@ def split_cache_attention(
   k_ts_idx: int | None = kwargs.get("k_ts_idx", None)
   v_ts_idx: int | None = kwargs.get("v_ts_idx", None)
   kv_block_size: int | None = kwargs.get("attention_kv_block_size", None)
+  query_block_size: int | None = kwargs.get("attention_query_block_size", None)
   if k_ts_idx is None or v_ts_idx is None:
     raise ValueError(
         "Timestamp indices not passed to attention module. The model is not"
@@ -294,6 +296,36 @@ def split_cache_attention(
       )
     if key[0].shape[k_ts_idx] != full_cache_length:
       kv_block_size = None
+
+  if query_block_size is not None and seq_len > query_block_size:
+    # Tile prefill queries into blocks of `query_block_size` to reduce peak
+    # attention-score activation memory by ~ceil(seq_len / query_block_size)x
+    # with exact numerical parity.
+    assert attention_mask is not None, "Mask should not be None!"
+    chunks = []
+    for start in range(0, seq_len, query_block_size):
+      end = min(start + query_block_size, seq_len)
+      block_len = end - start
+      q_chunk = query[:, :, start:end, :].reshape(
+          1, b * num_query_groups, g * block_len, h
+      )
+      m_chunk = attention_mask[:, :, start:end, :]
+      out_chunk = _scaled_dot_product_attention(
+          q_chunk,
+          key,
+          value,
+          h,
+          mask=m_chunk,
+          scale=scaling,
+          softcap=softcap,
+          k_ts_idx=k_ts_idx,
+          v_ts_idx=v_ts_idx,
+          kv_block_size=kv_block_size,
+      )
+      chunks.append(out_chunk.reshape(b, -1, block_len, h))
+    sdpa_out = torch.cat(chunks, dim=2).permute(0, 2, 1, 3)
+    return sdpa_out, None
+
   # bnth -> b(kg)th -> 1(bk)(gt)h
   query = query.reshape(1, b * num_query_groups, g * seq_len, h)
 
