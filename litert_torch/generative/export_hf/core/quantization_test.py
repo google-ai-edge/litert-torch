@@ -514,6 +514,43 @@ class QuantizationTest(parameterized.TestCase):
     self.assertTrue(os.path.exists(pass2_path))
     self.assertGreater(os.path.getsize(pass2_path), 0)
 
+  def test_quantize_model_streams_directly_to_target_path(self):
+    tmp_dir = self.create_tempdir().full_path
+    model_path = os.path.join(tmp_dir, "model_quantized.tflite")
+    with open(model_path, "wb") as f:
+      f.write(b"initial_model_bytes")
+
+    observed_calls = []
+
+    class FakeQuantizer:
+
+      def __init__(self, path):
+        self._path = path
+
+      def load_quantization_recipe(self, recipe):
+        del recipe
+
+      def quantize(self, serialize_to_path=None, stream_weights=False):
+        observed_calls.append((serialize_to_path, stream_weights))
+        with open(serialize_to_path, "wb") as f:
+          f.write(b"quantized_model_bytes")
+
+    with mock.patch.object(
+        quantization.quantizer_lib,
+        "Quantizer",
+        side_effect=FakeQuantizer,
+        autospec=True,
+    ):
+      out_path = quantization.quantize_model(
+          model_path, "dynamic_wi8_emb4_afp32"
+      )
+
+    self.assertEqual(out_path, model_path)
+    self.assertEqual(observed_calls, [(model_path, True)])
+    self.assertEqual(os.listdir(tmp_dir), ["model_quantized.tflite"])
+    with open(out_path, "rb") as f:
+      self.assertEqual(f.read(), b"quantized_model_bytes")
+
 
 if __name__ == "__main__":
   absltest.main()
