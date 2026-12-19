@@ -79,6 +79,27 @@ _PRESERVE_THINKING_RE = re.compile(
     r'(\bpreserve_thinking\s*\|\s*default\(\s*)false(\s*\))'
 )
 
+_CONTENT_MAP_TEXT_RE = re.compile(
+    r'([ \t]*)\{%-\s*elif\s+content\s+is\s+mapping\s+and\s+'
+    r'content(?:\["type"\]|\.get\("type"\))\s*==\s*"text"\s*-%\}'
+)
+
+_CONTENT_MAP_FALLBACK_RE = re.compile(
+    r'([ \t]*)\{%-\s*elif\s+content\s+is\s+mapping\s*-%\}\n'
+    r'([ \t]*)\{\{-\s*content\s*\|\s*tojson\s*-\}\}'
+)
+
+_ITEM_TEXT_RE = re.compile(
+    r'([ \t]*)\{%-\s*elif\s+item\s+is\s+mapping\s+and\s+'
+    r'item(?:\["type"\]|\.get\("type"\))\s*==\s*"text"\s*-%\}'
+)
+
+_AUDIO_TOOL_RESPONSE_ELSE_RE = re.compile(
+    r'([ \t]*)\{%-\s*else\s*-%\}\n'
+    r'([ \t]*)\{\{-\s*item\s*\|\s*tojson\s*-\}\}\n'
+    r'([ \t]*)\{%-\s*endif\s*-%\}'
+)
+
 
 def history_stable_template(template: str) -> str:
   """Keeps `<think>...</think>` blocks in multi-turn history for KV-cache reuse.
@@ -95,6 +116,93 @@ def history_stable_template(template: str) -> str:
     Jinja template string with `preserve_thinking` defaulted to `true`.
   """
   return _PRESERVE_THINKING_RE.sub(r'\g<1>true\g<2>', template, count=1)
+
+
+def unwrap_tool_response_template(template: str) -> str:
+  """Unwraps LiteRT-LM `{"type": "tool_response", "response": ...}` items.
+
+  LiteRT-LM's Conversation API passes `role="tool"` payloads as content objects
+  shaped `{"type": "tool_response", "response": <value>}`. Stock LFM3 Jinja
+  templates only check `type == "text"` and fall back to `tojson`, serializing
+  the wrapper object verbatim instead of its `response` payload.
+
+  Args:
+    template: Sanitized or raw LFM3 Jinja chat template string.
+
+  Returns:
+    Jinja template string with idempotent `tool_response` unwrapping branches.
+  """
+  if '"tool_response"' in template or "'tool_response'" in template:
+    return template
+
+  def _content_branch(indent: str) -> str:
+    body = indent + '    '
+    inner = indent + '        '
+    return (
+        f'{indent}{{%- elif content is mapping and content["type"] =='
+        ' "tool_response" -%}\n'
+        f'{body}{{%- if content["response"] is string -%}}\n'
+        f'{inner}{{{{- content["response"] -}}}}\n'
+        f'{body}{{%- else -%}}\n'
+        f'{inner}{{{{- content["response"] | tojson -}}}}\n'
+        f'{body}{{%- endif -%}}\n'
+    )
+
+  if _CONTENT_MAP_TEXT_RE.search(template):
+    template = _CONTENT_MAP_TEXT_RE.sub(
+        lambda m: _content_branch(m.group(1)) + m.group(0),
+        template,
+        count=1,
+    )
+  elif _CONTENT_MAP_FALLBACK_RE.search(template):
+    template = _CONTENT_MAP_FALLBACK_RE.sub(
+        lambda m: _content_branch(m.group(1)) + m.group(0),
+        template,
+        count=1,
+    )
+
+  def _item_branch(m: re.Match[str]) -> str:
+    indent = m.group(1)
+    body = indent + '    '
+    inner = indent + '        '
+    return (
+        f'{indent}{{%- elif item is mapping and item["type"] =='
+        ' "tool_response" -%}\n'
+        f'{body}{{%- if item["response"] is string -%}}\n'
+        f'{inner}{{%- set _ns.result = _ns.result + item["response"] -%}}\n'
+        f'{body}{{%- else -%}}\n'
+        f'{inner}{{%- set _ns.result = _ns.result + (item["response"] |'
+        ' tojson) -%}}\n'
+        f'{body}{{%- endif -%}}\n'
+        + m.group(0)
+    )
+
+  template = _ITEM_TEXT_RE.sub(_item_branch, template, count=1)
+
+  if 'render_tool_response' in template:
+    def _audio_rtr_branch(m: re.Match[str]) -> str:
+      indent = m.group(1)
+      body = m.group(2)
+      inner = body + '    '
+      return (
+          f'{indent}{{%- elif item is mapping and item["type"] =='
+          ' "tool_response" -%}\n'
+          f'{body}{{%- if item["response"] is string -%}}\n'
+          f'{inner}{{{{- item["response"] -}}}}\n'
+          f'{body}{{%- else -%}}\n'
+          f'{inner}{{{{- item["response"] | tojson -}}}}\n'
+          f'{body}{{%- endif -%}}\n'
+          f'{indent}{{%- elif item is mapping and item["type"] == "text"'
+          ' -%}\n'
+          f'{body}{{{{- (item["text"] or "") | string -}}}}\n'
+          + m.group(0)
+      )
+
+    template = _AUDIO_TOOL_RESPONSE_ELSE_RE.sub(
+        _audio_rtr_branch, template, count=1
+    )
+
+  return template
 
 
 def valid_mask_from_positions(position_ids: torch.Tensor) -> torch.Tensor:
@@ -1529,8 +1637,14 @@ class Lfm3Extension(extension.ModelExtension):
     template = getattr(llm_metadata, 'jinja_prompt_template', '')
     if template:
       template = history_stable_template(template)
+      if '<tool_call>' in template or '<tool_response>' in template:
+        template = unwrap_tool_response_template(template)
       llm_metadata.jinja_prompt_template = template
-      if '<think>' in template and hasattr(llm_metadata, 'supports_thinking'):
+      if (
+          '<think>' in template
+          and 'enable_thinking' in template
+          and hasattr(llm_metadata, 'supports_thinking')
+      ):
         llm_metadata.supports_thinking = True
       if '<tool_call>' in template:
         if hasattr(llm_metadata, 'supports_function_calling'):
