@@ -266,6 +266,9 @@ class ModelExtensionTest(parameterized.TestCase, googletest.TestCase):
       def get_prefill_decode_exportables(self, model_config, export_config):
         return (_DummyPrefill, _DummyDecode)
 
+      def get_embedder_exportable(self, model_config, export_config):
+        return _DummyExtraSubmodel
+
     ext = extension.get_model_extension('custom_arch')
     self.assertIsInstance(ext, CustomArchExtension)
     self.assertIs(ext, extension.get_model_extension('custom_arch_text'))
@@ -276,6 +279,14 @@ class ModelExtensionTest(parameterized.TestCase, googletest.TestCase):
     self.assertEqual(
         exportables.get_prefill_decode_exportables(model_cfg, exp_cfg),
         (_DummyPrefill, _DummyDecode),
+    )
+    self.assertIs(
+        exportables.get_embedder_exportable(model_cfg, exp_cfg),
+        _DummyExtraSubmodel,
+    )
+    # The base class keeps the generic embedder wrapper.
+    self.assertIsNone(
+        ModelExtension().get_embedder_exportable(model_cfg, exp_cfg)
     )
 
     removed = extension.unregister_model_extension('custom_arch')
@@ -480,6 +491,9 @@ class ModelExtensionTest(parameterized.TestCase, googletest.TestCase):
       def get_vision_exportables(self, model_config, export_config=None):
         return (_DummyVisionEncoder, None, None)
 
+      def get_embedder_exportable(self, model_config, export_config):
+        return _DummyExtraSubmodel
+
       def get_additional_exportables(self, model_config, export_config=None):
         return {'sub_b': _DummyExtraSubmodel, 'sub_c': _DummyVisionAdapter}
 
@@ -515,6 +529,10 @@ class ModelExtensionTest(parameterized.TestCase, googletest.TestCase):
     self.assertEqual(
         exportables.get_vision_exportables(model_cfg, exp_cfg),
         (_DummyVisionEncoder, None, None),
+    )
+    self.assertIs(
+        exportables.get_embedder_exportable(model_cfg, exp_cfg),
+        _DummyExtraSubmodel,
     )
     # Merged dict with UserOverrideExtension taking precedence on 'sub_b'.
     self.assertEqual(
