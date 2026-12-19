@@ -189,6 +189,48 @@ class StagesTest(absltest.TestCase):
     self.assertEqual(cfg.weight_quantization_recipe, "dynamic_wi8_afp32")
     self.assertEqual(cfg.quantization_recipe, "dynamic_wi8_afp32")
 
+  def test_npu_quantize_forwards_srq_overrides_without_leaking_stage1_recipe(
+      self,
+  ):
+    cfg = config_manager.build_pipeline_config(
+        model_id="google/gemma-3-270m-it",
+        target_vendor="qualcomm",
+        target_soc="SM8850",
+        calibration_range_scale_overrides={r".*(layernorm|rms_norm).*": 2.0},
+        float_output_signature_regex="^logits$",
+        no_quantize_regexes=[r"decode_logits_output$"],
+    )
+    with mock.patch.object(stages, "quant_func", autospec=True) as mock_quant:
+      stages.npu_quantize(
+          cfg,
+          input_litertlm="/tmp/in.litertlm",
+          output_litertlm="/tmp/out.litertlm",
+          calibration_dir="/tmp/calib",
+      )
+    kwargs = mock_quant.call_args.kwargs
+    self.assertNotIn("quantization_recipe", kwargs)
+    self.assertEqual(
+        kwargs["calibration_range_scale_overrides"],
+        {r".*(layernorm|rms_norm).*": 2.0},
+    )
+    self.assertEqual(kwargs["float_output_signature_regex"], "^logits$")
+    self.assertEqual(
+        kwargs["no_quantize_regexes"], [r"decode_logits_output$"]
+    )
+
+    cfg.srq_quantization_recipe = "/tmp/custom_srq.json"
+    with mock.patch.object(stages, "quant_func", autospec=True) as mock_quant:
+      stages.npu_quantize(
+          cfg,
+          input_litertlm="/tmp/in.litertlm",
+          output_litertlm="/tmp/out.litertlm",
+          calibration_dir="/tmp/calib",
+      )
+    self.assertEqual(
+        mock_quant.call_args.kwargs["quantization_recipe"],
+        "/tmp/custom_srq.json",
+    )
+
 
 if __name__ == "__main__":
   flags.FLAGS.set_default("calibration_result_save_dir", "/tmp")

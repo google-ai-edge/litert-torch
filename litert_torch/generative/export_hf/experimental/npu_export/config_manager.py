@@ -57,6 +57,10 @@ class NpuPipelineConfig:
 
   # Stage 3 Static Range Quantization Defaults
   calibration_range_scale: float = 1.0
+  calibration_range_scale_overrides: dict[str, float] | None = None
+  float_output_signature_regex: str | None = None
+  no_quantize_regexes: list[str] | None = None
+  srq_quantization_recipe: str | None = None
 
   # NPU Executor Metadata settings
   enable_neon_for_npu_greedy_sampling: bool | None = None
