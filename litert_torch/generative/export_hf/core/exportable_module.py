@@ -207,12 +207,18 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
     sliding_window = getattr(text_config, "sliding_window", None)
 
     valid_mask = None
-    if input_pos is not None:
+    if input_pos is not None and (
+        isinstance(input_pos.shape[0], int)
+        or self.export_config.sliding_window_ring_buffer_size is not None
+    ):
       # In a prefill chunk the runtime gives the real tokens increasing
       # positions and the padding rows position 0, so the positions mark the
       # padding rows. The token ids do not: a prompt may contain the pad token.
       # A slice of length prefill_length - 1 adds a 3 <= prefill_length guard
       # in torch.export, and the LiteRT GPU delegate rejects rank-1 padding.
+      # With a dynamic sequence length (`enable_dynamic_shape`), prefill takes
+      # exactly the prompt tokens without padding, so no valid mask is needed
+      # unless a sliding-window ring buffer cache requires one.
       pos = input_pos.unsqueeze(0)
       prev = torch.cat(
           (pos[:, :1], pos),

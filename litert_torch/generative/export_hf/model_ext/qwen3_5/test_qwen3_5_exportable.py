@@ -493,6 +493,39 @@ class Qwen35ExportableTest(absltest.TestCase):
     self.assertNotIn("cache", plain_out.kwargs)
     self.assertIsNotNone(plain_out.kwargs["past_key_values"])
 
+  def test_g_dynamic_shape_prefill_export(self):
+    """Exports prefill with a dynamic number of tokens and no valid mask."""
+    export_config = exportable_module_config.ExportableModuleConfig(
+        model="qwen3_5_dummy",
+        task=exportable_module_config.ExportTask.TEXT_GENERATION,
+        batch_size=1,
+        cache_length=64,
+        prefill_lengths=[16],
+        enable_dynamic_shape=True,
+    )
+    prefill_mod = qwen3_5_exportable.LiteRTExportableModuleForQwen3_5Prefill(
+        self.hf_model, export_config
+    )
+    inputs, dynamic_shapes = prefill_mod.get_sample_inputs(self.config)[
+        "prefill"
+    ]
+    self.assertIsInstance(inputs["mask"], torch.Tensor)
+    self.assertIsInstance(dynamic_shapes["mask"], dict)
+
+    static_model = prefill_mod.model.static_model
+    with mock.patch.object(
+        static_model, "forward", wraps=static_model.forward
+    ) as forward:
+      torch.export.export(
+          prefill_mod, args=(), kwargs=inputs, dynamic_shapes=dynamic_shapes
+      )
+
+    # A prefill with a dynamic number of tokens has no padding, so the model
+    # gets no valid mask.
+    self.assertNotEmpty(forward.call_args_list)
+    for call in forward.call_args_list:
+      self.assertIsNone(call.kwargs.get("valid_mask"))
+
 
 if __name__ == "__main__":
   absltest.main()
