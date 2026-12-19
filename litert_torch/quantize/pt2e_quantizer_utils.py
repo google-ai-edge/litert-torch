@@ -461,6 +461,33 @@ def _annotate_conv_bn_relu(
   return _do_annotate_conv_bn(gm, quantization_config, filter_fn, has_relu=True)
 
 
+class _ConvBnPattern(torch.nn.Module):
+  """Module wrapper for exporting conv-bn[-relu] matching patterns."""
+
+  def __init__(self, conv_fn: Callable, has_relu: bool, relu_is_inplace: bool):
+    super().__init__()
+    self._conv_fn = conv_fn
+    self._has_relu = has_relu
+    self._relu_is_inplace = relu_is_inplace
+
+  def forward(
+      self, x, conv_weight, conv_bias, bn_weight, bn_bias, bn_rm, bn_rv
+  ):
+    conv = self._conv_fn(x, conv_weight, conv_bias)
+    bn = F.batch_norm(conv, bn_rm, bn_rv, bn_weight, bn_bias, training=True)
+    if self._has_relu:
+      output = F.relu_(bn) if self._relu_is_inplace else F.relu(bn)
+    else:
+      output = bn
+    return output, {
+        "input": x,
+        "conv": conv,
+        "weight": conv_weight,
+        "bias": conv_bias,
+        "output": output,
+    }
+
+
 def _do_annotate_conv_bn(
     gm: torch.fx.GraphModule,
     quantization_config: Optional[QuantizationConfig],
@@ -474,25 +501,6 @@ def _do_annotate_conv_bn(
   The output of the pattern must include a dictionary from string name to node
   for the following names: "input", "conv", "weight", "bias", and "output".
   """
-
-  def get_pattern(conv_fn: Callable, relu_is_inplace: bool):
-    def _conv_bn(x, conv_weight, conv_bias, bn_weight, bn_bias, bn_rm, bn_rv):
-      conv = conv_fn(x, conv_weight, conv_bias)
-      bn = F.batch_norm(conv, bn_rm, bn_rv, bn_weight, bn_bias, training=True)
-      if has_relu:
-        output = F.relu_(bn) if relu_is_inplace else F.relu(bn)
-      else:
-        output = bn
-      return output, {
-          "input": x,
-          "conv": conv,
-          "weight": conv_weight,
-          "bias": conv_bias,
-          "output": output,
-      }
-
-    return _conv_bn
-
   # Needed for matching, otherwise the matches gets filtered out due to unused
   # nodes returned by batch norm
   gm.graph.eliminate_dead_code()
@@ -513,7 +521,7 @@ def _do_annotate_conv_bn(
 
   # Match against all conv dimensions and cuda variants
   for (conv_fn, example_inputs), is_cuda, relu_is_inplace in combinations:
-    pattern = get_pattern(conv_fn, relu_is_inplace)
+    pattern = _ConvBnPattern(conv_fn, has_relu, relu_is_inplace)
     pattern = _get_aten_graph_module_for_pattern(
         pattern, example_inputs, is_cuda
     )
