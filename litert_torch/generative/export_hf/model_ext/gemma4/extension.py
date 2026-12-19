@@ -32,6 +32,7 @@ Full-featured multimodal extension illustrating:
 """
 
 import dataclasses
+from typing import Any, Callable
 
 from litert_torch.generative.export_hf.model_ext import extension as extension_lib
 from litert_torch.generative.export_hf.model_ext.gemma4 import audio_exportable as gemma4_audio_exportable
@@ -43,6 +44,8 @@ from litert_torch.generative.export_hf.model_ext.gemma4 import split_cache_expor
 from litert_torch.generative.export_hf.model_ext.gemma4 import vision_budgets as gemma4_vision_budgets
 from litert_torch.generative.export_hf.model_ext.gemma4 import vision_exportable as gemma4_vision_exportable
 
+import torch
+
 
 @extension_lib.register_model_extension(override=False)
 class Gemma4Extension(extension_lib.ModelExtension):
@@ -53,6 +56,54 @@ class Gemma4Extension(extension_lib.ModelExtension):
       'gemma4_text',
   )
   extra_kwargs_keys = gemma4_vision_budgets.EXTRA_KWARGS_KEYS
+
+  def resolve_checkpoint_tensor(
+      self,
+      param_name: str,
+      try_load: Callable[[str], Any],
+      model_config: Any = None,
+      export_config: Any = None,
+  ) -> torch.Tensor | None:
+    """Builds `qkv_proj` of `attention_k_eq_v` layers for the composite.
+
+    With `use_qkv_norm_rope_composite`, these layers fuse `k_proj` into the
+    value slot of `qkv_proj` (`FusedGemma4TextAttention.value_from_key`), so
+    the fused weight is `[q_proj; k_proj; k_proj]`.
+
+    Args:
+      param_name: Export module parameter name.
+      try_load: Loads a checkpoint tensor by name, or returns `None`.
+      model_config: The loaded model config.
+      export_config: The active `ExportableModuleConfig`.
+
+    Returns:
+      The fused tensor, or `None` to fall back to the standard resolution.
+    """
+    if not getattr(export_config, 'use_qkv_norm_rope_composite', False):
+      return None
+    head, sep, tail = param_name.rpartition('.self_attn.qkv_proj.')
+    if not sep or tail not in ('weight', 'bias'):
+      return None
+    text_config = (
+        model_config.get_text_config()
+        if hasattr(model_config, 'get_text_config')
+        else getattr(model_config, 'text_config', model_config)
+    )
+    if not getattr(text_config, 'attention_k_eq_v', False):
+      return None
+    layer_idx = head.rpartition('.')[2]
+    layer_types = getattr(text_config, 'layer_types', None)
+    if (
+        not layer_idx.isdigit()
+        or not layer_types
+        or layer_types[int(layer_idx)] == 'sliding_attention'
+    ):
+      return None
+    q = try_load(f'{head}.self_attn.q_proj.{tail}')
+    k = try_load(f'{head}.self_attn.k_proj.{tail}')
+    if q is None or k is None:
+      return None
+    return torch.cat([q, k, k], dim=0)
 
   def update_export_config(self, export_config, model_config):
     """See base class."""
