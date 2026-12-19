@@ -294,6 +294,24 @@ def _aten_embedding(gm: torch.fx.GraphModule, node: torch.fx.Node):
   node.target = embedding
 
 
+def _resize_scales_match_output_size(node: torch.fx.Node, scale_factors):
+  """Whether the source coordinates of PyTorch match the TFLite resize ops.
+
+  TFLite resize ops map output to input coordinates with in_size / out_size.
+  When scale_factors is given (and not recomputed), PyTorch uses
+  1 / scale_factor instead, which differs when in_size * scale_factor is not
+  an integer.
+  """
+  if not scale_factors:
+    return True
+  input_hw = node.args[0].meta["val"].shape[-2:]
+  output_hw = node.meta["val"].shape[-2:]
+  return all(
+      s is None or float(o) == float(i) * s
+      for i, o, s in zip(input_hw, output_hw, scale_factors)
+  )
+
+
 @_register_composite_builder(torch.ops.aten.upsample_bilinear2d.vec)
 def _aten_upsample_bilinear2d_vec(_, node: torch.fx.Node):
   """Build a composite for aten.upsample_bilinear2d.vec."""
@@ -303,6 +321,12 @@ def _aten_upsample_bilinear2d_vec(_, node: torch.fx.Node):
   # Which is a valid assumption for, given that composite/mark_tensor wrapper
   # should semantically prevents any future mutations on the op.
   output_h, output_w = node.meta["val"].shape[-2:]
+  node_kwargs = args_mapper.get_full_kwargs(node.args, node.kwargs)
+  if not node_kwargs["align_corners"] and not _resize_scales_match_output_size(
+      node, node_kwargs["scale_factors"]
+  ):
+    # Leave the op to the decomposition, which honors scale_factors.
+    return
 
   def upsample_bilinear2d_vec(*args, **kwargs):
     nonlocal op, args_mapper
@@ -333,6 +357,20 @@ def _aten_upsample_nearest2d_vec(_, node: torch.fx.Node):
   # Which is a valid assumption for, given that composite/mark_tensor wrapper
   # should semantically prevents any future mutations on the op.
   output_h, output_w = node.meta["val"].shape[-2:]
+  # The composite lowers to TFLite RESIZE_NEAREST_NEIGHBOR with
+  # half_pixel_centers=True, which picks the same source pixels as PyTorch's
+  # nearest mode only for integer upsampling factors. Leave other cases to the
+  # decomposition.
+  node_kwargs = args_mapper.get_full_kwargs(node.args, node.kwargs)
+  input_h, input_w = node.args[0].meta["val"].shape[-2:]
+  if (
+      output_h % input_h
+      or output_w % input_w
+      or not _resize_scales_match_output_size(
+          node, node_kwargs["scale_factors"]
+      )
+  ):
+    return
 
   def upsample_nearest2d_vec(*args, **kwargs):
     nonlocal op, args_mapper
