@@ -835,6 +835,33 @@ class TestConvert(testing.V1V2TestCase):
           model_coverage.compare_tflite_torch(edge_model, torch_module, args)
       )
 
+  def test_convert_conv1d_string_padding(self):
+    """Tests conversion of nn.Conv1d with padding given as "same" or "valid"."""
+    test_configs = [
+        # (kernel_size, padding, dilation, groups)
+        (3, "same", 1, 1),
+        # Even kernels need one more padded element at the end.
+        (4, "same", 1, 1),
+        (2, "same", 3, 2),
+        (5, "same", 2, 1),
+        (3, "valid", 1, 1),
+        (4, "valid", 2, 2),
+    ]
+    for k, padding, dilation, groups in test_configs:
+      torch_module = nn.Conv1d(
+          in_channels=4,
+          out_channels=6,
+          kernel_size=k,
+          padding=padding,
+          dilation=dilation,
+          groups=groups,
+      ).eval()
+      args = (torch.randn(1, 4, 16),)
+      edge_model = litert_torch.convert(torch_module, args)
+      self.assertTrue(
+          model_coverage.compare_tflite_torch(edge_model, torch_module, args)
+      )
+
   def test_convert_conv1d_sequential(self):
     """Tests conversion of chained 1D convolutions with bias fusion."""
 
