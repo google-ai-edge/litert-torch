@@ -23,7 +23,7 @@ from litert_torch.generative.export_hf.core import attention as attention_lib
 from litert_torch.generative.export_hf.core import export_lib
 from litert_torch.generative.export_hf.core import exportable_module_config
 from litert_torch.generative.export_hf.core import weights_loader
-import litert_torch.generative.export_hf.model_ext as _
+from litert_torch.generative.export_hf.model_ext import extension as model_ext_extension
 from litert_torch.generative.export_hf.model_ext.gemma4 import patch
 from litert_torch.generative.export_hf.model_ext.gemma4 import vision_exportable
 from litert_torch.generative.layers import moe
@@ -749,6 +749,7 @@ class PatchTest(parameterized.TestCase):
           shared_kv_states=shared_kv_states,
       )
 
+    model_ext_extension.ensure_moe_experts_registered()
     with patch.gemma4_litert_patch():
       patched_config = _get_dummy_gemma4_text_config()
       patched_config.enable_moe_block = True
