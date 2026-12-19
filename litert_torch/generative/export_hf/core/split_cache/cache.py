@@ -349,6 +349,7 @@ LAYER_TYPE_TO_CLASS = {
     "full_attention": LiteRTLMSplitCacheLayer,
     "sliding_attention": LiteRTLMSplitCacheLayer,
     "conv": cache_lib.LiteRTLMConvCacheLayer,
+    "linear_attention": cache_lib.LiteRTLMConvCacheLayer,
 }
 
 
@@ -424,6 +425,14 @@ def _flatten_kvc_t(
       flattened.append(cache_layer.conv_states)
       flat_names.append(f"c_{i}")
       continue
+    if layer_types[i] == "linear_attention":
+      assert hasattr(cache_layer, "conv_states")
+      assert hasattr(cache_layer, "recurrent_states")
+      flattened.append(cache_layer.conv_states)
+      flat_names.append(f"c_{i}")
+      flattened.append(cache_layer.recurrent_states)
+      flat_names.append(f"r_{i}")
+      continue
     flattened.append(cache_layer.keys[0])  # pyrefly: ignore[missing-attribute]
     flat_names.append(f"k_{i}")
     flattened.append(cache_layer.values[0])  # pyrefly: ignore[missing-attribute]
@@ -460,6 +469,18 @@ def _unflatten_kvc_t(
           cache_lib.LiteRTLMConvCacheLayer(
               conv_states=values[c_cache_idx],
               batch_size=batch_size,
+          )
+      )
+      continue
+    if layer_type == "linear_attention":
+      c_cache_idx = flat_names.index(f"c_{i}")
+      r_cache_idx = flat_names.index(f"r_{i}")
+      kv_entries.append(
+          cache_lib.LiteRTLMConvCacheLayer(
+              conv_states=values[c_cache_idx],
+              recurrent_states=values[r_cache_idx],
+              batch_size=batch_size,
+              layer_type=layer_type,
           )
       )
       continue
