@@ -21,6 +21,7 @@ import cycle.
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import os
 import shutil
@@ -28,6 +29,7 @@ from typing import Any
 
 from litert_torch import progress
 
+from litert_quantizer import algorithm_manager
 from litert_quantizer import qtyping
 from litert_quantizer import quantizer as quantizer_lib
 from litert_quantizer import recipe as recipe_lib
@@ -244,6 +246,8 @@ def is_quant_disabled(recipe: Any) -> bool:
 def maybe_quantize_model(
     model_path: str,
     quantization_recipe: str | None = None,
+    *,
+    direct_embedding_lookup: bool = False,
 ) -> str:
   """Quantizes a .tflite model if a recipe is provided.
 
@@ -252,6 +256,9 @@ def maybe_quantize_model(
     quantization_recipe: A `litert_quantizer` recipe name, a local recipe name
       or a path to a `.json` recipe. `None`, `''`, `'none'`, `'null'` and
       `'false'` disable quantization.
+    direct_embedding_lookup: If True, overrides wildcard weight-only rules so
+      `EMBEDDING_LOOKUP` reads symmetric quantized tables directly instead of
+      inserting a `DEQUANTIZE` op.
 
   Returns:
     The path of the quantized model, or `model_path` if quantization is
@@ -263,7 +270,11 @@ def maybe_quantize_model(
   if is_quant_disabled(quantization_recipe):
     return model_path
   assert quantization_recipe is not None
-  return quantize_model(model_path, str(quantization_recipe).strip())
+  return quantize_model(
+      model_path,
+      str(quantization_recipe).strip(),
+      direct_embedding_lookup=direct_embedding_lookup,
+  )
 
 
 def quantize_and_cleanup(
@@ -273,6 +284,7 @@ def quantize_and_cleanup(
     keep_temporary_files: bool = False,
     output_path: str | None = None,
     run_gc: bool = True,
+    direct_embedding_lookup: bool = False,
 ) -> str:
   """Applies optional comma-separated quantization passes and cleans up intermediates.
 
@@ -290,6 +302,9 @@ def quantize_and_cleanup(
     output_path: Optional final destination path. When provided and different
       from the resulting path, moves the final artifact to `output_path`.
     run_gc: Whether to invoke `gc.collect()` after each quantization pass.
+    direct_embedding_lookup: If True, overrides wildcard weight-only rules so
+      `EMBEDDING_LOOKUP` reads symmetric quantized tables directly instead of
+      inserting a `DEQUANTIZE` op.
 
   Returns:
     Path to the final `.tflite` (or moved `output_path`) artifact.
@@ -299,7 +314,12 @@ def quantize_and_cleanup(
   if normalized is not None:
     for pass_recipe in normalized.split(','):
       prev_path = current_path
-      current_path = maybe_quantize_model(prev_path, pass_recipe)
+      if direct_embedding_lookup:
+        current_path = maybe_quantize_model(
+            prev_path, pass_recipe, direct_embedding_lookup=True
+        )
+      else:
+        current_path = maybe_quantize_model(prev_path, pass_recipe)
       if (
           not keep_temporary_files
           and current_path != prev_path
@@ -322,10 +342,93 @@ def quantize_and_cleanup(
   return current_path
 
 
+def _enable_direct_embedding_lookup(
+    recipe: qtyping.ModelQuantizationRecipe,
+) -> qtyping.ModelQuantizationRecipe:
+  """Overrides wildcard weight-only rules so EMBEDDING_LOOKUP skips DEQUANTIZE.
+
+  Weight-only recipes (such as `weight_only_wi8_afp32` and
+  `weight_only_wi4_afp32`) apply `explicit_dequantize=True` via a wildcard
+  `operation='*'` rule, causing `litert_quantizer` to emit
+  `DEQUANTIZE(quantized_table) -> EMBEDDING_LOOKUP`. That materializes the
+  entire float32 vocabulary table at runtime before indexing a single token.
+  LiteRT's `EMBEDDING_LOOKUP` natively reads symmetric quantized tables
+  (INT8/INT4/INT2) and dequantizes only the looked-up rows with bit-exact
+  results.
+
+  For each wildcard rule with `explicit_dequantize=True` whose weight config is
+  valid for direct `EMBEDDING_LOOKUP` (`compute_precision=INTEGER`,
+  `explicit_dequantize=False`) under `litert_quantizer`'s policy, this appends
+  an `EMBEDDING_LOOKUP` override for the same `regex` unless that `regex`
+  already carries an explicit `EMBEDDING_LOOKUP` rule. Preserving rule order
+  ensures any later explicit `EMBEDDING_LOOKUP` or `NO_QUANTIZE` rule still
+  takes precedence.
+
+  Args:
+    recipe: Resolved `ModelQuantizationRecipe` (list of rule dicts).
+
+  Returns:
+    The recipe, with direct `EMBEDDING_LOOKUP` overrides inserted where valid.
+  """
+  explicit_emb_regexes = {
+      rule.get('regex')
+      for rule in recipe
+      if rule.get('operation') == recipe_lib.TFLOperationName.EMBEDDING_LOOKUP
+  }
+  updated: qtyping.ModelQuantizationRecipe = []
+  for rule in recipe:
+    updated.append(rule)
+    if rule.get('operation') != recipe_lib.TFLOperationName.ALL_SUPPORTED:
+      continue
+    regex = rule.get('regex')
+    if regex in explicit_emb_regexes:
+      continue
+    algorithm_key = rule.get('algorithm_key')
+    raw_op_config = rule.get('op_config')
+    if (
+        not algorithm_key
+        or algorithm_key == recipe_lib.AlgorithmName.NO_QUANTIZE
+        or not raw_op_config
+    ):
+      continue
+    op_config = qtyping.OpQuantizationConfig.from_dict(raw_op_config)
+    if (
+        not op_config.explicit_dequantize
+        or op_config.compute_precision != qtyping.ComputePrecision.FLOAT
+        or op_config.activation_tensor_config is not None
+        or op_config.weight_tensor_config is None
+    ):
+      continue
+    direct_op_config = dataclasses.replace(
+        op_config,
+        compute_precision=qtyping.ComputePrecision.INTEGER,
+        explicit_dequantize=False,
+    )
+    try:
+      algorithm_manager.check_op_quantization_config(
+          algorithm_key,
+          recipe_lib.TFLOperationName.EMBEDDING_LOOKUP,
+          direct_op_config,
+      )
+    except ValueError:
+      continue
+    override_mgr = recipe_manager.RecipeManager()
+    override_mgr.add_quantization_config(
+        regex=regex,
+        operation_name=recipe_lib.TFLOperationName.EMBEDDING_LOOKUP,
+        op_config=direct_op_config,
+        algorithm_key=algorithm_key,
+    )
+    updated.extend(override_mgr.get_quantization_recipe())
+  return updated
+
+
 @progress.task('Quantize model')
 def quantize_model(
     model_path: str,
     quantization_recipe: str,
+    *,
+    direct_embedding_lookup: bool = False,
 ) -> str:
   """Quantizes a .tflite model with the given recipe.
 
@@ -333,6 +436,9 @@ def quantize_model(
     model_path: Path of the float .tflite model.
     quantization_recipe: A `litert_quantizer` recipe name, a local recipe name
       or a path to a `.json` recipe.
+    direct_embedding_lookup: If True, overrides wildcard weight-only rules so
+      `EMBEDDING_LOOKUP` reads symmetric quantized tables directly instead of
+      inserting a `DEQUANTIZE` op.
 
   Returns:
     The path of the quantized model, `<model>_quantized.tflite`.
@@ -358,5 +464,10 @@ def quantize_model(
         f'Invalid quantization recipe: {quantization_recipe}. Please check'
         ' the recipe name.'
     ) from e
+  if direct_embedding_lookup:
+    current_recipe = qt.get_quantization_recipe()
+    updated_recipe = _enable_direct_embedding_lookup(current_recipe)
+    if len(updated_recipe) != len(current_recipe):
+      qt.load_quantization_recipe(updated_recipe)
   qt.quantize().export_model(quantized_model_path, overwrite=True)
   return quantized_model_path
