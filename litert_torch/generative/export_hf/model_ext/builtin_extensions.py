@@ -23,6 +23,10 @@ compose built-in extensions directly (e.g.
 `compose_extensions(builtin_extensions.Gemma3Extension, MyCustomPatch)`).
 """
 
+# Imported first: replaces `use_kernel_forward_from_hub` / `use_kernelized_func`
+# before transformers modeling modules apply them to RMSNorm classes at import
+# time.
+from litert_torch.generative.export_hf.core import patches as _
 from litert_torch.generative.export_hf.model_ext.bonsai_flux2 import extension as bonsai_flux2_ext
 from litert_torch.generative.export_hf.model_ext.falcon_h1 import extension as falcon_h1_ext
 from litert_torch.generative.export_hf.model_ext.flux2_klein import extension as flux2_klein_ext

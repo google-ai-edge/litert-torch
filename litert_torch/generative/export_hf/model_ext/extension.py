@@ -1419,6 +1419,7 @@ def unregister_model_extension(model_type: str) -> ModelExtension | None:
 
 def registered_model_types() -> tuple[str, ...]:
   """Returns the tuple of `model_type` keys currently in the registry."""
+  _ensure_builtin_extensions_loaded()
   return tuple(_EXTENSION_REGISTRY.keys())
 
 
@@ -1574,10 +1575,30 @@ _BUILTIN_EXTENSIONS_MODULE = (
     'litert_torch.generative.export_hf.model_ext.builtin_extensions'
 )
 _BUILTINS_LOADED = False
+_MOE_EXPERTS_REGISTERED = False
+
+
+def ensure_moe_experts_registered() -> None:
+  """Registers LiteRT MoE expert forward implementations with transformers."""
+  global _MOE_EXPERTS_REGISTERED
+  if _MOE_EXPERTS_REGISTERED:
+    return
+  try:
+    moe = importlib.import_module('litert_torch.generative.layers.moe')
+    transformers_moe = importlib.import_module('transformers.integrations.moe')
+    transformers_moe.ALL_EXPERTS_FUNCTIONS.register(
+        'litert_moe', moe.litert_moe_experts_forward
+    )
+    transformers_moe.ALL_EXPERTS_FUNCTIONS.register(
+        'litert_moe_sequential', moe.litert_sequential_experts_forward
+    )
+    _MOE_EXPERTS_REGISTERED = True
+  except (ImportError, AttributeError):
+    pass
 
 
 def _ensure_builtin_extensions_loaded() -> None:
-  """Imports `builtin_extensions` once so all built-in extensions register."""
+  """Imports `builtin_extensions` once on first use."""
   global _BUILTINS_LOADED
   if _BUILTINS_LOADED:
     return
@@ -1605,6 +1626,7 @@ def get_model_extension(model_type: str | None) -> ModelExtension | None:
   """
   if not model_type:
     return None
+  ensure_moe_experts_registered()
   if model_type in _EXTENSION_REGISTRY:
     return _EXTENSION_REGISTRY[model_type]
   _ensure_builtin_extensions_loaded()
@@ -1722,6 +1744,7 @@ def infer_model_type_from_extensions(
       export_config, 'extension_modules', None
   ):
     load_extension_modules(export_config.extension_modules)
+  _ensure_builtin_extensions_loaded()
   _load_entry_point_extensions()
   explicit_ext = (
       getattr(export_config, 'model_extension', None)

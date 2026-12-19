@@ -754,6 +754,7 @@ def load_model(
   config._attn_implementation = 'lrt_transposed_attention'  # pylint: disable=protected-access
 
   if export_config.moe_exports_implementation:
+    model_ext_extension.ensure_moe_experts_registered()
     config._experts_implementation = export_config.moe_exports_implementation  # pylint: disable=protected-access
     if hasattr(config, 'text_config'):
       config.text_config._experts_implementation = export_config.moe_exports_implementation  # pylint: disable=protected-access
