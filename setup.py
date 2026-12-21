@@ -104,7 +104,7 @@ setup(
         "typer<0.29.0",
         "kagglehub",
         "tabulate",
-        "torch>=2.4.0,<2.16.0",
+        "torch>=2.4.0,<2.17.0",
         "ai-edge-litert[model-utils]>=2.5.0,<2.6.0",
         "litert-quantizer==0.13.*",
         "litert-converter==0.7.*",
