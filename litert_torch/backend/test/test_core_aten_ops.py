@@ -717,6 +717,27 @@ class TestCoreAtenOps(parameterized.TestCase):
         dict(),
     )
 
+  def test_conv_transpose_not_rewritten_to_resize_bilinear(self):
+    configs = [
+        ((2, 8, 50), (8, 8, 3), [2], [1], 1),
+        ((2, 8, 50), (8, 8, 5), [3], [2], 1),
+        ((2, 8, 50), (8, 1, 2), [2], [0], 8),
+        ((2, 8, 50), (8, 4, 2), [2], [0], 2),
+        ((1, 8, 12, 10), (8, 8, 1, 3), [1, 2], [0, 1], 1),
+        ((1, 8, 7, 7), (8, 8, 3, 3), [2, 2], [1, 1], 1),
+    ]
+    for in_shape, weight_shape, stride, pad, groups in configs:
+      x = torch.randn(in_shape)
+      weight = torch.randn(weight_shape)
+      bias = torch.randn(weight_shape[1] * groups)
+      dilation = [1] * len(stride)
+      output_pad = [0] * len(stride)
+      self._run_export_convert_and_compare(
+          torch.ops.aten.convolution.default,
+          (x, weight, bias, stride, pad, dilation, True, output_pad, groups),
+          dict(),
+      )
+
   def test_conv_transpose2d_output_padding(self):
     x = torch.randn(1, 1, 8, 8)
     weight = torch.randn(1, 1, 3, 3)
