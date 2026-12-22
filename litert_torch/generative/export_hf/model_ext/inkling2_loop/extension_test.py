@@ -1253,6 +1253,412 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
             f"Expected {expected_comp} composites, got {composite_counts}",
         )
 
+  def test_ring_buffer_defaults_validation_and_metadata(self):
+    ext = inkling2_ext.Inkling2LoopExtension()
+    cfg = _tiny_config()
+
+    cpu_gpu_defaults = ext.get_export_defaults(
+        {"text_config": {"sliding_window_size": 1024}}, target="cpu_gpu"
+    )
+    self.assertEqual(
+        cpu_gpu_defaults.export_kwargs["sliding_window_ring_buffer_size"], 1024
+    )
+    npu_defaults = ext.get_export_defaults(
+        {"text_config": {"sliding_window_size": 1024}}, target="npu"
+    )
+    self.assertNotIn(
+        "sliding_window_ring_buffer_size", npu_defaults.export_kwargs
+    )
+
+    # Ring size < sliding_window_size is rejected.
+    with self.assertRaisesRegex(ValueError, "sliding_window_size"):
+      bad_small = exportable_module_config.ExportableModuleConfig(
+          model="inkling2_loop",
+          cache_length=64,
+          prefill_lengths=[4],
+          sliding_window_ring_buffer_size=32,
+      )
+      cfg_big_window = _tiny_config()
+      cfg_big_window.sliding_window_size = 40
+      ext.update_export_config(bad_small, cfg_big_window)
+
+    # Ring size < max(prefill_lengths) is rejected to avoid write collisions.
+    with self.assertRaisesRegex(ValueError, "max\\(prefill_lengths\\)"):
+      bad_prefill = exportable_module_config.ExportableModuleConfig(
+          model="inkling2_loop",
+          cache_length=128,
+          prefill_lengths=[64],
+          sliding_window_ring_buffer_size=32,
+      )
+      ext.update_export_config(bad_prefill, cfg)
+
+    # Ring size >= cache_length automatically falls back to linear cache.
+    small_cache_cfg = exportable_module_config.ExportableModuleConfig(
+        model="inkling2_loop",
+        cache_length=32,
+        prefill_lengths=[4],
+        sliding_window_ring_buffer_size=32,
+    )
+    updated_small = ext.update_export_config(small_cache_cfg, cfg)
+    self.assertIsNone(updated_small.sliding_window_ring_buffer_size)
+
+    # Valid ring buffer config emits TYPE_LOCAL_* for sliding layers and
+    # TYPE_GLOBAL_* for full layers in ExecutorMetadata.
+    ring_cfg = exportable_module_config.ExportableModuleConfig(
+        model="inkling2_loop",
+        cache_length=64,
+        prefill_lengths=[4],
+        sliding_window_ring_buffer_size=32,
+    )
+    updated_ring = ext.update_export_config(ring_cfg, cfg)
+    self.assertEqual(updated_ring.sliding_window_ring_buffer_size, 32)
+
+    class _Artifacts:
+      model_config = cfg
+
+    exec_meta = inkling2_metadata.build_inkling2_loop_executor_metadata(
+        _Artifacts(), updated_ring, None
+    )
+    bufs_by_name = {
+        b.prefill_input_name: b
+        for b in exec_meta.llm_executor_metadata.state_buffers
+    }
+    # Logical layer 0 -> phys 0 (sliding), logical layer 1 -> phys 1 (full).
+    self.assertEqual(bufs_by_name["kv_cache_k_0"].type, 3)  # TYPE_LOCAL_KEY
+    self.assertEqual(bufs_by_name["kv_cache_v_0"].type, 4)  # TYPE_LOCAL_VALUE
+    self.assertEqual(bufs_by_name["kv_cache_k_0"].maximum_sequence_length, 32)
+    self.assertEqual(bufs_by_name["kv_cache_k_0"].minimum_sequence_length, 8)
+    self.assertEqual(bufs_by_name["kv_cache_k_1"].type, 1)  # TYPE_GLOBAL_KEY
+    self.assertEqual(bufs_by_name["kv_cache_v_1"].type, 2)  # TYPE_GLOBAL_VALUE
+    self.assertEqual(bufs_by_name["kv_cache_k_1"].maximum_sequence_length, 64)
+    self.assertEqual(
+        exec_meta.llm_executor_metadata.attention_mask_settings.sliding_window_size,
+        8,
+    )
+
+  def test_ring_buffer_multi_step_wrap_around_parity(self):
+    cfg = _tiny_config()
+    model = inkling2_static.Inkling2LoopStaticForCausalLM(cfg).eval()
+    _init_random_weights(model, seed=101)
+
+    total_tokens = 30
+    gen = torch.Generator().manual_seed(7)
+    all_tokens = torch.randint(
+        1, cfg.unpadded_vocab_size, (1, total_tokens), generator=gen
+    ).to(torch.int32)
+
+    # Uncached full-sequence reference logits `[1, 30, vocab]`.
+    with torch.no_grad():
+      ref_logits, _ = model(
+          all_tokens,
+          torch.arange(total_tokens, dtype=torch.int32).unsqueeze(0),
+      )
+
+    for apply_gpu_composites in (False, True):
+      with self.subTest(apply_gpu_composites=apply_gpu_composites):
+        export_cfg = exportable_module_config.ExportableModuleConfig(
+            model="inkling2_loop",
+            cache_length=48,
+            batch_size=1,
+            apply_gpu_composites=apply_gpu_composites,
+            use_sdpa_composite=False,
+        )
+        # Ring buffer size 12 (> sliding_window_size=8, < cache_length=48)
+        # wraps multiple times across padded prefill chunks and decode steps.
+        cache = inkling2_cache.Inkling2LoopLiteRTLMCache.create_from_config(
+            cfg,
+            export_cfg,
+            batch_size=1,
+            cache_length=48,
+            sliding_window_ring_buffer_size=12,
+        )
+        layer0 = cache.layers[0]
+        layer1 = cache.layers[1]
+        assert isinstance(layer0, inkling2_cache.Inkling2LoopCacheLayer)
+        assert isinstance(layer1, inkling2_cache.Inkling2LoopCacheLayer)
+        assert layer0.keys is not None and layer1.keys is not None
+        self.assertEqual(layer0.keys.shape[2], 12)
+        self.assertEqual(layer1.keys.shape[2], 48)
+
+        def _make_param(start: int, update_len: int) -> torch.Tensor:
+          end = start + update_len
+          return torch.tensor(
+              [[[[start, end, end, update_len, 0, 0, 0]]]], dtype=torch.int32
+          )
+
+        # Prefill chunks: 6 (padded to 8), 8 (wraps past 12), 5 (padded to 8).
+        chunks = [(0, 6, 8), (6, 8, 8), (14, 5, 8)]
+        with torch.no_grad():
+          for start, valid_len, chunk_len in chunks:
+            toks = torch.zeros((1, chunk_len), dtype=torch.int32)
+            toks[0, :valid_len] = all_tokens[0, start : start + valid_len]
+            pos = torch.zeros((1, chunk_len), dtype=torch.int32)
+            pos[0, :valid_len] = torch.arange(
+                start, start + valid_len, dtype=torch.int32
+            )
+            vm = torch.zeros((1, chunk_len), dtype=torch.float32)
+            vm[0, :valid_len] = 1.0
+            full_mask = inkling2_exportable.create_causal_mask(
+                chunk_len, 48, pos[0]
+            )
+            cache.set_cache_runtime_args({"cache_position": pos[0]})
+            extra: dict[str, object] = {}
+            if apply_gpu_composites:
+              extra = {
+                  "apply_gpu_composites": True,
+                  "param_tensor": _make_param(start, valid_len),
+              }
+            logits, cache = model(
+                toks,
+                pos,
+                past_key_values=cache,
+                attention_mask=full_mask,
+                valid_mask=vm,
+                **extra,
+            )
+            torch.testing.assert_close(
+                logits[:, :valid_len, :],
+                ref_logits[:, start : start + valid_len, :],
+                atol=1e-4,
+                rtol=1e-4,
+            )
+
+          # Decode steps 19..29 (wraps past 24).
+          for step in range(19, total_tokens):
+            tok = all_tokens[:, step : step + 1]
+            pos = torch.tensor([[step]], dtype=torch.int32)
+            full_mask = inkling2_exportable.create_causal_mask(1, 48, pos[0])
+            cache.set_cache_runtime_args({"cache_position": pos[0]})
+            extra = {}
+            if apply_gpu_composites:
+              extra = {
+                  "apply_gpu_composites": True,
+                  "param_tensor": _make_param(step, 1),
+              }
+            logits, cache = model(
+                tok,
+                pos,
+                past_key_values=cache,
+                attention_mask=full_mask,
+                **extra,
+            )
+            torch.testing.assert_close(
+                logits,
+                ref_logits[:, step : step + 1, :],
+                atol=1e-4,
+                rtol=1e-4,
+            )
+
+  def test_tiny_v2_export_ring_buffer_composites_and_shapes(self):
+    if not converter_v2.is_supported():
+      self.skipTest("Converter V2 requires a newer TensorFlow build.")
+    cfg = _tiny_config()
+    cfg.moe_intermediate_size = 32
+    model = inkling2_static.Inkling2LoopStaticForCausalLM(cfg).eval()
+    _init_random_weights(model, seed=31)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      ckpt_dir = os.path.join(tmpdir, "ckpt")
+      out_dir = os.path.join(tmpdir, "out")
+      os.makedirs(ckpt_dir, exist_ok=True)
+      with open(os.path.join(ckpt_dir, "config.json"), "w") as f:
+        json.dump(cfg.to_dict(), f)
+      vocab = {"<pad>": 0, "<bos>": 1, "<eos>": 2, "<unk>": 3}
+      for idx in range(4, cfg.vocab_size):
+        vocab[f"tok_{idx}"] = idx
+      with open(os.path.join(ckpt_dir, "tokenizer.json"), "w") as f:
+        json.dump(
+            {
+                "version": "1.0",
+                "truncation": None,
+                "padding": None,
+                "added_tokens": [],
+                "normalizer": None,
+                "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": None,
+                "decoder": None,
+                "model": {
+                    "type": "WordLevel",
+                    "vocab": vocab,
+                    "unk_token": "<unk>",
+                },
+            },
+            f,
+        )
+      with open(os.path.join(ckpt_dir, "tokenizer_config.json"), "w") as f:
+        json.dump(
+            {
+                "tokenizer_class": "PreTrainedTokenizerFast",
+                "pad_token": "<pad>",
+                "bos_token": "<bos>",
+                "eos_token": "<eos>",
+                "unk_token": "<unk>",
+            },
+            f,
+        )
+      sd = {
+          k: v.detach().cpu().contiguous()
+          for k, v in model.state_dict().items()
+      }
+      safetensors.torch.save_file(
+          sd, os.path.join(ckpt_dir, "model.safetensors")
+      )
+
+      export_lib.export(
+          model=ckpt_dir,
+          output_dir=out_dir,
+          prefill_lengths=[4],
+          cache_length=64,
+          sliding_window_ring_buffer_size=32,
+          quantization_recipe="none",
+          use_v2=True,
+          bundle_litert_lm=False,
+          litert_lm_llm_metadata_override="none",
+          keep_temporary_files=True,
+          apply_gpu_composites=True,
+          externalize_weights=False,
+          delete_in_memory_params=True,
+      )
+
+      tflite_path = os.path.join(out_dir, "model.tflite")
+      self.assertTrue(os.path.isfile(tflite_path))
+      fb_model = tfl_flatbuffer_utils.read_model(tflite_path)
+
+      # Verify sliding KV caches use ring size 32 and global caches use 64,
+      # and no `local_mask` input is added.
+      checked_sgs = 0
+      for sig in fb_model.signatureDefs:
+        sg = fb_model.subgraphs[sig.subgraphIndex]
+        inp_shapes = {
+            (
+                inp.name.decode("utf-8")
+                if isinstance(inp.name, bytes)
+                else str(inp.name)
+            ): list(sg.tensors[inp.tensorIndex].shape)
+            for inp in sig.inputs
+        }
+        self.assertNotIn("local_mask", inp_shapes)
+        if "kv_cache_k_0" in inp_shapes:
+          checked_sgs += 1
+          # Logical layer 0 (sliding): ring buffer 32; layer 1 (full): 64.
+          self.assertEqual(inp_shapes["kv_cache_k_0"][2], 32)
+          self.assertEqual(inp_shapes["kv_cache_v_0"][3], 32)
+          self.assertEqual(inp_shapes["kv_cache_k_1"][2], 64)
+          self.assertEqual(inp_shapes["kv_cache_v_1"][3], 64)
+      self.assertGreaterEqual(checked_sgs, 2)
+
+      # Verify zero GATHER_ND ops, zero 0D runtime inputs to rank-mismatched
+      # binary elementwise ops (which ML Drift's `PreCheckTfLiteShape` rejects),
+      # and presence of cache_update/runtime_bmm.
+      composite_counts: dict[str, int] = {}
+      binary_elem_ops = {
+          qtyping.BuiltinOperator.ADD,
+          qtyping.BuiltinOperator.SUB,
+          qtyping.BuiltinOperator.MUL,
+          qtyping.BuiltinOperator.LESS,
+          qtyping.BuiltinOperator.LESS_EQUAL,
+          qtyping.BuiltinOperator.GREATER,
+          qtyping.BuiltinOperator.GREATER_EQUAL,
+          qtyping.BuiltinOperator.FLOOR_MOD,
+      }
+      for sg in fb_model.subgraphs:
+        for op in sg.operators:
+          op_code = fb_model.operatorCodes[op.opcodeIndex]
+          builtin = max(op_code.deprecatedBuiltinCode, op_code.builtinCode)
+          self.assertNotEqual(builtin, 107, "Unexpected GATHER_ND op")
+          if builtin in binary_elem_ops and len(op.inputs) == 2:
+            t0 = sg.tensors[op.inputs[0]]
+            t1 = sg.tensors[op.inputs[1]]
+            b0 = fb_model.buffers[t0.buffer]
+            b1 = fb_model.buffers[t1.buffer]
+            is_rt0 = b0.data is None or len(b0.data) == 0
+            is_rt1 = b1.data is None or len(b1.data) == 0
+            if is_rt0 and is_rt1 and len(t0.shape) != len(t1.shape):
+              self.assertNotEmpty(
+                  t0.shape,
+                  f"0D runtime input to rank-mismatched binary op {builtin}",
+              )
+              self.assertNotEmpty(
+                  t1.shape,
+                  f"0D runtime input to rank-mismatched binary op {builtin}",
+              )
+          if (
+              builtin == qtyping.BuiltinOperator.STABLEHLO_COMPOSITE
+              and getattr(op, "builtinOptions2", None) is not None
+          ):
+            comp_name = getattr(op.builtinOptions2, "name", b"")
+            if isinstance(comp_name, bytes):
+              comp_name = comp_name.decode("utf-8", errors="ignore")
+            composite_counts[comp_name] = composite_counts.get(comp_name, 0) + 1
+      self.assertGreater(composite_counts.get("odml.cache_update", 0), 0)
+      self.assertGreater(composite_counts.get("odml.runtime_bmm", 0), 0)
+
+      # Verify non-foldable SSA ordering in prefill: every sliding ring-buffer
+      # `odml.cache_update` must have both `odml.runtime_bmm` ops reading that
+      # layer's `(key_past, value_past)` as strict SSA ancestors via input 2
+      # (`param_tensor`), preventing schedulers from reordering the write before
+      # the reads.
+      checked_prefill_ring_deps = 0
+      for sig in fb_model.signatureDefs:
+        sig_key = (
+            sig.signatureKey.decode("utf-8")
+            if isinstance(sig.signatureKey, bytes)
+            else str(sig.signatureKey)
+        )
+        if not sig_key.startswith("prefill"):
+          continue
+        sg = fb_model.subgraphs[sig.subgraphIndex]
+        producer_op: dict[int, int] = {}
+        bmm_by_kv_tid: dict[int, list[int]] = {}
+        ring_updates: list[tuple[int, int, int, int]] = []
+        for op_idx, op in enumerate(sg.operators):
+          for out_tid in op.outputs:
+            producer_op[out_tid] = op_idx
+          op_code = fb_model.operatorCodes[op.opcodeIndex]
+          builtin = max(op_code.deprecatedBuiltinCode, op_code.builtinCode)
+          if (
+              builtin == qtyping.BuiltinOperator.STABLEHLO_COMPOSITE
+              and getattr(op, "builtinOptions2", None) is not None
+          ):
+            comp_name = getattr(op.builtinOptions2, "name", b"")
+            if isinstance(comp_name, bytes):
+              comp_name = comp_name.decode("utf-8", errors="ignore")
+            if comp_name == "odml.runtime_bmm":
+              bmm_by_kv_tid.setdefault(op.inputs[1], []).append(op_idx)
+            elif comp_name == "odml.cache_update":
+              # Sliding ring layers read graph-input KV caches (len 32) directly
+              # in `runtime_bmm` before `cache_update`.
+              k_tid, v_tid = op.inputs[3], op.inputs[4]
+              if (
+                  len(sg.tensors[k_tid].shape) == 4
+                  and sg.tensors[k_tid].shape[2] == 32
+              ):
+                ring_updates.append((op_idx, op.inputs[2], k_tid, v_tid))
+
+        for cu_idx, param_tid, k_tid, v_tid in ring_updates:
+          checked_prefill_ring_deps += 1
+          self.assertIn(k_tid, bmm_by_kv_tid)
+          self.assertIn(v_tid, bmm_by_kv_tid)
+          # Walk SSA ancestors reachable from `param_tid` (input 2 of
+          # `odml.cache_update`).
+          ancestors: set[int] = set()
+          stack = [param_tid]
+          while stack:
+            tid = stack.pop()
+            p_idx = producer_op.get(tid)
+            if p_idx is None or p_idx in ancestors:
+              continue
+            ancestors.add(p_idx)
+            stack.extend(sg.operators[p_idx].inputs)
+          for bmm_idx in bmm_by_kv_tid[k_tid] + bmm_by_kv_tid[v_tid]:
+            self.assertIn(
+                bmm_idx,
+                ancestors,
+                f"Prefill ring cache_update op#{cu_idx} is missing SSA"
+                f" dependency on runtime_bmm op#{bmm_idx}",
+            )
+      self.assertGreater(checked_prefill_ring_deps, 0)
+
 
 if __name__ == "__main__":
   absltest.main()

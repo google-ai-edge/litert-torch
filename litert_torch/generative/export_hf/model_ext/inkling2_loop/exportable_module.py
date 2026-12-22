@@ -191,10 +191,13 @@ class Inkling2LoopExportableMixin:
       return inputs, {"kv_cache": [None] * len(flat_tensors)}
     flat_shapes: list[dict[int, Any] | None] = []
     for layer in kv_cache.layers:
-      k_ts = int(getattr(layer, "k_ts_idx", 2))
-      v_ts = int(getattr(layer, "v_ts_idx", 3))
-      flat_shapes.append({k_ts: export_config.cache_length_dim})
-      flat_shapes.append({v_ts: export_config.cache_length_dim})
+      if getattr(layer, "is_sliding", False):
+        flat_shapes.extend([None, None])
+      else:
+        k_ts = int(getattr(layer, "k_ts_idx", 2))
+        v_ts = int(getattr(layer, "v_ts_idx", 3))
+        flat_shapes.append({k_ts: export_config.cache_length_dim})
+        flat_shapes.append({v_ts: export_config.cache_length_dim})
       flat_shapes.extend([None] * len(getattr(layer, "conv_states", ())))
     return inputs, {"kv_cache": flat_shapes}
 

@@ -421,6 +421,18 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
     if is_vlm and has_vision:
       export_kwargs["export_vision_encoder"] = True
       export_kwargs["externalize_embedder"] = True
+    text_cfg_dict = (
+        config_dict.get("text_config")
+        if isinstance(config_dict.get("text_config"), Mapping)
+        else config_dict
+    )
+    sliding_window = (
+        text_cfg_dict.get("sliding_window_size")
+        if isinstance(text_cfg_dict, Mapping)
+        else None
+    )
+    if sliding_window and not is_npu:
+      export_kwargs["sliding_window_ring_buffer_size"] = int(sliding_window)
     if not is_npu:
       default_recipe = os.path.join(
           os.path.dirname(os.path.abspath(__file__)),
@@ -558,6 +570,29 @@ class Inkling2LoopExtension(extension_lib.ModelExtension):
         )
 
     export_config.cache_implementation = "Inkling2LoopLiteRTLMCache"
+    ring_size = getattr(export_config, "sliding_window_ring_buffer_size", None)
+    if ring_size is not None:
+      ring_size = int(ring_size)
+      sliding_window = int(text_cfg.sliding_window_size)
+      if ring_size < sliding_window:
+        raise ValueError(
+            f"sliding_window_ring_buffer_size ({ring_size}) must be >="
+            f" sliding_window_size ({sliding_window})."
+        )
+      if ring_size >= int(export_config.cache_length):
+        # Full linear cache is already <= ring_size; skip ring-buffer overhead.
+        export_config.sliding_window_ring_buffer_size = None
+      else:
+        max_prefill = max(
+            (int(p) for p in (export_config.prefill_lengths or (1,))),
+            default=1,
+        )
+        if ring_size < max_prefill:
+          raise ValueError(
+              f"sliding_window_ring_buffer_size ({ring_size}) must be >="
+              f" max(prefill_lengths) ({max_prefill}) to avoid concurrent"
+              " ring-buffer write collisions."
+          )
     if getattr(export_config, "export_vision_encoder", False):
       export_config.externalize_embedder = True
     if getattr(export_config, "pad_token_id", None) is None:

@@ -180,6 +180,10 @@ def build_inkling2_loop_executor_metadata(
 
   llm_exec = executor_metadata.llm_executor_metadata
   max_cache_len = int(export_config.cache_length)
+  ring_size = getattr(export_config, "sliding_window_ring_buffer_size", None)
+  use_ring_buffer = ring_size is not None
+  local_cache_len = int(ring_size) if use_ring_buffer else max_cache_len
+  sliding_window = int(getattr(text_cfg, "sliding_window_size", 1024) or 1024)
   total_layers = int(text_cfg.total_num_hidden_layers)
   num_convs = int(getattr(text_cfg, "number_of_conv_states", 4) or 4)
   k_ts = (
@@ -192,6 +196,8 @@ def build_inkling2_loop_executor_metadata(
   policy_default = executor_metadata_pb2.StateBuffer.POLICY_DEFAULT
   type_global_k = executor_metadata_pb2.StateBuffer.TYPE_GLOBAL_KEY_CACHE
   type_global_v = executor_metadata_pb2.StateBuffer.TYPE_GLOBAL_VALUE_CACHE
+  type_local_k = executor_metadata_pb2.StateBuffer.TYPE_LOCAL_KEY_CACHE
+  type_local_v = executor_metadata_pb2.StateBuffer.TYPE_LOCAL_VALUE_CACHE
   type_linear_attn = executor_metadata_pb2.StateBuffer.TYPE_LINEAR_ATTENTION
 
   def _add_buf(
@@ -199,6 +205,7 @@ def build_inkling2_loop_executor_metadata(
       buf_type: Any,
       seq_axis: int | None = None,
       max_seq_len: int | None = None,
+      min_seq_len: int | None = None,
   ) -> None:
     buf = llm_exec.state_buffers.add()
     buf.prefill_input_name = name
@@ -211,27 +218,51 @@ def build_inkling2_loop_executor_metadata(
       buf.sequence_axis = seq_axis
     if max_seq_len is not None:
       buf.maximum_sequence_length = max_seq_len
+    if min_seq_len is not None:
+      buf.minimum_sequence_length = min_seq_len
 
-  # Known limitation: sliding-window layers currently use full `cache_length`
-  # linear KV buffers (`TYPE_GLOBAL_{KEY,VALUE}_CACHE`) with windowing applied
-  # in the attention mask, because `odml.fused_sdpa_cache_update` / ring-buffer
-  # `TYPE_LOCAL_*` caches do not yet support per-head 4D `position_bias` and
-  # per-token `sinks`.
   for i in range(total_layers):
-    _add_buf(
-        f"kv_cache_k_{i}",
-        type_global_k,
-        seq_axis=k_ts,
-        max_seq_len=max_cache_len,
-    )
-    _add_buf(
-        f"kv_cache_v_{i}",
-        type_global_v,
-        seq_axis=v_ts,
-        max_seq_len=max_cache_len,
-    )
+    phys_idx = text_cfg.physical_layer_index_for_cache(i)
+    is_sliding = text_cfg.layer_types[phys_idx] == "hybrid_sliding"
+    if use_ring_buffer and is_sliding:
+      _add_buf(
+          f"kv_cache_k_{i}",
+          type_local_k,
+          seq_axis=k_ts,
+          max_seq_len=local_cache_len,
+          min_seq_len=sliding_window,
+      )
+      _add_buf(
+          f"kv_cache_v_{i}",
+          type_local_v,
+          seq_axis=v_ts,
+          max_seq_len=local_cache_len,
+          min_seq_len=sliding_window,
+      )
+    else:
+      _add_buf(
+          f"kv_cache_k_{i}",
+          type_global_k,
+          seq_axis=k_ts,
+          max_seq_len=max_cache_len,
+      )
+      _add_buf(
+          f"kv_cache_v_{i}",
+          type_global_v,
+          seq_axis=v_ts,
+          max_seq_len=max_cache_len,
+      )
     for c_idx in range(num_convs):
       _add_buf(f"kv_cache_c_{i}_{c_idx}", type_linear_attn)
+
+  if use_ring_buffer:
+    llm_exec.attention_mask_settings.attention_mask_type = (
+        executor_metadata_pb2.ATTENTION_MASK_TYPE_CAUSAL
+    )
+    llm_exec.attention_mask_settings.local_attention_mask_type = (
+        executor_metadata_pb2.ATTENTION_MASK_TYPE_CAUSAL
+    )
+    llm_exec.attention_mask_settings.sliding_window_size = sliding_window
 
   # Short convolution states cannot be rolled back by truncating KV history.
   llm_exec.max_history_size = 0

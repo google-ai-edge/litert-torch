@@ -1123,6 +1123,7 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
     v_ts_idx: int,
     apply_gpu_composites: bool = False,
     param_tensor: torch.Tensor | None = None,
+    is_global: bool = True,
 ) -> torch.Tensor:
   """Rank-4 GQA attention with relative bias and per-token attention sinks."""
   b, num_heads, q_len, head_dim = query_states.shape
@@ -1147,7 +1148,7 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
   if use_runtime_bmm:
     assert param_tensor is not None
     attn_weights = runtime_bmm_lib.runtime_bmm(
-        q_scaled, key_cache, param_tensor, is_global=True, is_src=False
+        q_scaled, key_cache, param_tensor, is_global=is_global, is_src=False
     )
   elif k_ts_idx == 2:
     # key_cache: [B, K, S, D] -> bmm_4d contracts last dim D -> [B, K, G*T, S].
@@ -1202,7 +1203,11 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
   if use_runtime_bmm:
     assert param_tensor is not None
     attn_output = runtime_bmm_lib.runtime_bmm(
-        probs_grouped, value_cache, param_tensor, is_global=True, is_src=True
+        probs_grouped,
+        value_cache,
+        param_tensor,
+        is_global=is_global,
+        is_src=True,
     )
   elif v_ts_idx == 3:
     # value_cache: [B, K, D, S] -> bmm_4d contracts last dim S -> [B, K, G*T, D]
@@ -1216,6 +1221,88 @@ def _inkling2_gqa_attention_with_bias_and_sinks(
         query_states.dtype
     )
   attn_output = attn_output.reshape(b, num_heads, q_len, head_dim)
+  return (
+      attn_output.transpose(1, 2)
+      .reshape(b, q_len, num_heads * head_dim)
+      .to(query_states.dtype)
+  )
+
+
+def _inkling2_gqa_split_ring_attention_with_bias_and_sinks(
+    query_states: torch.Tensor,
+    key_past: torch.Tensor,
+    value_past: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    position_bias: torch.Tensor,
+    sinks: torch.Tensor,
+    scaling: float,
+    num_key_value_groups: int,
+    k_ts_idx: int,
+    v_ts_idx: int,
+    apply_gpu_composites: bool = False,
+    param_tensor_past: torch.Tensor | None = None,
+) -> torch.Tensor:
+  """Split-attention prefill over `[past_ring_R, cur_T]` with bias and sinks."""
+  b, num_heads, q_len, head_dim = query_states.shape
+  num_kv_heads = num_heads // num_key_value_groups
+  ring_len = int(key_past.shape[2 if k_ts_idx == 2 else 3])
+  use_runtime_bmm = (
+      apply_gpu_composites
+      and param_tensor_past is not None
+      and k_ts_idx == 2
+      and v_ts_idx == 3
+  )
+
+  q_scaled = (
+      (query_states * scaling)
+      .to(key_past.dtype)
+      .reshape(b, num_kv_heads, num_key_value_groups * q_len, head_dim)
+  )
+  if use_runtime_bmm:
+    assert param_tensor_past is not None
+    logits_past = runtime_bmm_lib.runtime_bmm(
+        q_scaled, key_past, param_tensor_past, is_global=False, is_src=False
+    )
+  elif k_ts_idx == 2:
+    logits_past = bmm_lib.bmm_4d(q_scaled, key_past)
+  else:
+    logits_past = torch.matmul(q_scaled, key_past)
+
+  logits_cur = bmm_lib.bmm_4d(q_scaled, key_states.to(key_past.dtype))
+  attn_weights = torch.cat([logits_past, logits_cur], dim=-1)
+  kv_len = ring_len + q_len
+  attn_weights = attn_weights.reshape(b, num_heads, q_len, kv_len)
+  attn_weights = attn_weights + position_bias.to(attn_weights.dtype)
+
+  if attention_mask is not None:
+    neg_fill = torch.full(
+        (1,), -1e4, dtype=attn_weights.dtype, device=attn_weights.device
+    )
+    attn_weights = torch.where(attention_mask > -1.0, attn_weights, neg_fill)
+
+  combined_logits = torch.cat([attn_weights.float(), sinks.float()], dim=-1)
+  probs = F.softmax(combined_logits, dim=-1)[..., :-1].to(value_past.dtype)
+  probs_grouped = probs.reshape(
+      b, num_kv_heads, num_key_value_groups * q_len, kv_len
+  )
+  probs_past, probs_cur = probs_grouped.split([ring_len, q_len], dim=-1)
+
+  if use_runtime_bmm:
+    assert param_tensor_past is not None
+    out_past = runtime_bmm_lib.runtime_bmm(
+        probs_past, value_past, param_tensor_past, is_global=False, is_src=True
+    )
+  elif v_ts_idx == 3:
+    out_past = bmm_lib.bmm_4d(probs_past, value_past)
+  else:
+    out_past = torch.matmul(probs_past, value_past)
+
+  out_cur = bmm_lib.bmm_4d(
+      probs_cur, value_states.to(value_past.dtype).transpose(-2, -1)
+  )
+  attn_output = (out_past + out_cur).reshape(b, num_heads, q_len, head_dim)
   return (
       attn_output.transpose(1, 2)
       .reshape(b, q_len, num_heads * head_dim)
@@ -1346,16 +1433,7 @@ class Inkling2LoopAttention(nn.Module):
         apply_gpu_composites=apply_gpu_composites,
     )
 
-    if cache is not None:
-      key_cache, value_cache = cache.update(
-          key_states, value_states, cache_layer_idx, cache_kwargs=kwargs
-      )
-    else:
-      key_cache = key_states
-      value_cache = (
-          value_states.transpose(-2, -1) if v_ts_idx == 3 else value_states
-      )
-
+    seq_len = int(hidden_states.shape[1])
     position_bias = self.relative_position_bias(
         rel_raw,
         relative_distance,
@@ -1366,9 +1444,100 @@ class Inkling2LoopAttention(nn.Module):
     )
     sinks = (
         sink_raw
-        if hidden_states.shape[1] == 1
+        if seq_len == 1
         else sink_raw.transpose(1, 2).unsqueeze(-1)
     )
+
+    cache_layer = (
+        cache.layers[cache_layer_idx]
+        if (cache is not None and getattr(cache, "layers", None))
+        else None
+    )
+    is_ring_layer = bool(
+        self.is_sliding
+        and cache_layer is not None
+        and getattr(cache_layer, "is_sliding", False)
+    )
+
+    if is_ring_layer:
+      assert cache_layer is not None
+      pos_1d = (
+          position_ids[0] if position_ids.ndim == 2 else position_ids.view(-1)
+      )
+      sliding_param = kwargs.get("sliding_param_tensor", param_tensor)
+      sliding_param_past = kwargs.get(
+          "sliding_param_tensor_past", sliding_param
+      )
+      param_is_clamped = kwargs.get("sliding_param_tensor") is not None
+      if seq_len == 1:
+        # Decode: write single token to slot `pos % R` first (its previous
+        # occupant is R >= W tokens old, already outside the window).
+        key_cache, value_cache = cache_layer.update_ring_buffer(
+            key_states,
+            value_states,
+            cache_position=pos_1d,
+            valid_mask=valid_mask,
+            param_tensor=sliding_param,
+            apply_gpu_composites=apply_gpu_composites,
+            param_is_clamped=param_is_clamped,
+        )
+        attn_output = _inkling2_gqa_attention_with_bias_and_sinks(
+            query_states=query_states,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            attention_mask=attention_mask,
+            position_bias=position_bias,
+            sinks=sinks,
+            scaling=self.scaling,
+            num_key_value_groups=self.num_key_value_groups,
+            k_ts_idx=k_ts_idx,
+            v_ts_idx=v_ts_idx,
+            apply_gpu_composites=apply_gpu_composites,
+            param_tensor=sliding_param,
+            is_global=False,
+        )
+      else:
+        # Prefill: attend over `[past_ring_R, cur_T]` first, then write `cur_T`
+        # into the ring buffer with a data dependency on `attn_output` so all
+        # reads of `key_past` / `value_past` complete before in-place overwrite.
+        attn_output = _inkling2_gqa_split_ring_attention_with_bias_and_sinks(
+            query_states=query_states,
+            key_past=cache_layer.keys,
+            value_past=cache_layer.values,
+            key_states=key_states,
+            value_states=value_states,
+            attention_mask=attention_mask,
+            position_bias=position_bias,
+            sinks=sinks,
+            scaling=self.scaling,
+            num_key_value_groups=self.num_key_value_groups,
+            k_ts_idx=k_ts_idx,
+            v_ts_idx=v_ts_idx,
+            apply_gpu_composites=apply_gpu_composites,
+            param_tensor_past=sliding_param_past,
+        )
+        cache_layer.update_ring_buffer(
+            key_states,
+            value_states,
+            cache_position=pos_1d,
+            valid_mask=valid_mask,
+            param_tensor=sliding_param,
+            apply_gpu_composites=apply_gpu_composites,
+            dependency=attn_output,
+            param_is_clamped=param_is_clamped,
+        )
+      return self.o_proj(attn_output, o_gate_raw)
+
+    if cache is not None:
+      key_cache, value_cache = cache.update(
+          key_states, value_states, cache_layer_idx, cache_kwargs=kwargs
+      )
+    else:
+      key_cache = key_states
+      value_cache = (
+          value_states.transpose(-2, -1) if v_ts_idx == 3 else value_states
+      )
+
     attn_output = _inkling2_gqa_attention_with_bias_and_sinks(
         query_states=query_states,
         key_cache=key_cache,
@@ -1382,6 +1551,7 @@ class Inkling2LoopAttention(nn.Module):
         v_ts_idx=v_ts_idx,
         apply_gpu_composites=apply_gpu_composites,
         param_tensor=param_tensor,
+        is_global=True,
     )
     return self.o_proj(attn_output, o_gate_raw)
 
@@ -1717,23 +1887,34 @@ class Inkling2LoopStaticTextModel(nn.Module):
       dtype: torch.dtype,
   ) -> tuple[
       dict[str, torch.Tensor | None],
-      torch.Tensor,
-      dict[int, tuple[torch.Tensor, torch.Tensor]],
+      dict[str, torch.Tensor],
+      dict[str, tuple[torch.Tensor, torch.Tensor]],
+      int | None,
   ]:
     device = position_ids.device
+    sliding_ring_len: int | None = None
+    full_cache_len: int | None = None
     if cache is not None and getattr(cache, "layers", None):
-      layer0 = cache.layers[0]
-      k_ts = int(getattr(layer0, "k_ts_idx", 2))
-      cache_len = int(layer0.keys.shape[k_ts])
-    elif isinstance(attention_mask, torch.Tensor):
-      cache_len = int(attention_mask.shape[-1])
-    else:
-      cache_len = seq_len
+      for layer in cache.layers:
+        k_ts = int(getattr(layer, "k_ts_idx", 2))
+        layer_len = int(layer.keys.shape[k_ts])
+        if getattr(layer, "is_sliding", False):
+          if sliding_ring_len is None:
+            sliding_ring_len = layer_len
+        elif full_cache_len is None:
+          full_cache_len = layer_len
+    if full_cache_len is None:
+      if isinstance(attention_mask, torch.Tensor):
+        full_cache_len = int(attention_mask.shape[-1])
+      elif sliding_ring_len is not None:
+        full_cache_len = sliding_ring_len
+      else:
+        full_cache_len = seq_len
 
     # position_ids is [B, T] (B=1).
     q_pos = position_ids[0].to(torch.int32)  # [T]
-    kv_pos = torch.arange(cache_len, device=device, dtype=torch.int32)  # [S]
-    rel_dist = q_pos.unsqueeze(1) - kv_pos  # [T, S]
+    kv_pos = torch.arange(full_cache_len, device=device, dtype=torch.int32)
+    full_rel_dist = q_pos.unsqueeze(1) - kv_pos  # [T, S_full]
 
     if isinstance(attention_mask, dict):
       full_mask = attention_mask.get("full_attention")
@@ -1743,53 +1924,135 @@ class Inkling2LoopStaticTextModel(nn.Module):
       sliding_mask = attention_mask
 
     if full_mask is None:
-      causal_invalid = rel_dist < 0
+      causal_invalid = full_rel_dist < 0
       full_mask = torch.where(
-          causal_invalid.view(1, 1, seq_len, cache_len),
+          causal_invalid.view(1, 1, seq_len, full_cache_len),
           torch.full((1,), -1e4, dtype=dtype, device=device),
           torch.zeros((1,), dtype=dtype, device=device),
       )
 
-    # Always enforce sliding_window_size on sliding layers even if caller only
-    # supplied a global causal mask.
-    sliding_invalid = (rel_dist < 0) | (
-        rel_dist >= self.config.sliding_window_size
-    )
-    base_sliding = sliding_mask if sliding_mask is not None else full_mask
-    sliding_mask_enforced = torch.where(
-        sliding_invalid.view(1, 1, seq_len, cache_len),
-        torch.full((1,), -1e4, dtype=base_sliding.dtype, device=device),
-        base_sliding,
+    full_ext = int(self.config.rel_extent)
+    sliding_w = int(self.config.sliding_window_size)
+    if seq_len == 1:
+      full_gather_idx = (
+          full_rel_dist.clamp(0, full_ext - 1).to(torch.int32).reshape(-1)
+      )
+    else:
+      full_m_width = full_ext + seq_len - 1
+      full_gather_idx = (
+          (q_pos[0:1] - kv_pos + (seq_len - 1))
+          .clamp(0, full_m_width - 1)
+          .to(torch.int32)
+      )
+    full_valid_rel = ((full_rel_dist >= 0) & (full_rel_dist < full_ext)).view(
+        1, 1, seq_len, full_cache_len
     )
 
-    # Precompute 1D gather indices (length `S`) and valid masks once per unique
-    # rel_extent instead of repeating across all 48 logical attention layers.
-    rel_precomputed: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-    for ext in {
-        int(self.config.sliding_window_size),
-        int(self.config.rel_extent),
-    }:
-      if seq_len == 1:
-        gather_idx = rel_dist.clamp(0, ext - 1).to(torch.int32).reshape(-1)
+    if sliding_ring_len is None:
+      # Linear sliding-window mode: mask over full `cache_length`.
+      sliding_invalid = (full_rel_dist < 0) | (full_rel_dist >= sliding_w)
+      base_sliding = sliding_mask if sliding_mask is not None else full_mask
+      sliding_mask_enforced = torch.where(
+          sliding_invalid.view(1, 1, seq_len, full_cache_len),
+          torch.full((1,), -1e4, dtype=base_sliding.dtype, device=device),
+          base_sliding,
+      )
+      sliding_rel_dist = full_rel_dist
+      if sliding_w == full_ext:
+        sliding_gather_idx = full_gather_idx
+        sliding_valid_rel = full_valid_rel
       else:
-        m_width = ext + seq_len - 1
-        gather_idx = (
-            (q_pos[0] - kv_pos + (seq_len - 1))
-            .clamp(0, m_width - 1)
+        if seq_len == 1:
+          sliding_gather_idx = (
+              full_rel_dist.clamp(0, sliding_w - 1).to(torch.int32).reshape(-1)
+          )
+        else:
+          sw_m_width = sliding_w + seq_len - 1
+          sliding_gather_idx = (
+              (q_pos[0] - kv_pos + (seq_len - 1))
+              .clamp(0, sw_m_width - 1)
+              .to(torch.int32)
+          )
+        sliding_valid_rel = (
+            (full_rel_dist >= 0) & (full_rel_dist < sliding_w)
+        ).view(1, 1, seq_len, full_cache_len)
+    else:
+      # Ring-buffer sliding-window mode:
+      # - Decode (T=1): write-first into `[R]`; slot `s` has modular distance
+      #   `d = ((p % R) + R - s) % R` (always non-negative dividend).
+      # - Prefill (T>1): split attention over `[past_R, cur_T]`; each past slot
+      #   `s` holds static token `col_pos[s] = (start - 1) - wrapped_diff(s)`
+      #   independent of query `t`, so relative distance is linear in `t` and
+      #   uses the exact same zero-chunk Transformer-XL `rel_skew` + 1D gather.
+      ring_len = sliding_ring_len
+      mask_dtype = full_mask.dtype if full_mask is not None else dtype
+      slots = torch.arange(ring_len, device=device, dtype=torch.int32)
+      if seq_len == 1:
+        # Keep `p` 1D `[1]` (not 0D scalar) so every 2-input elementwise op
+        # (`SUB`, `LESS_EQUAL`) has equal rank `[1]` vs `[R]` and passes ML
+        # Drift's `PreCheckTfLiteShape` for 100% single-delegate GPU execution.
+        p = q_pos[0:1]
+        p_mod = p % ring_len
+        d = (p_mod + ring_len - slots) % ring_len  # [R]
+        valid_slot = (d < sliding_w) & (d <= p)
+        sliding_valid_rel = valid_slot.view(1, 1, 1, ring_len)
+        sliding_mask_enforced = torch.where(
+            sliding_valid_rel,
+            torch.zeros((1,), dtype=mask_dtype, device=device),
+            torch.full((1,), -1e4, dtype=mask_dtype, device=device),
+        )
+        sliding_gather_idx = d.clamp(0, sliding_w - 1).to(torch.int32)
+        sliding_rel_dist = d.view(1, ring_len)
+      else:
+        # Keep `start` 1D `[1]` so all ring index ops stay rank-1 `[1]` vs `[R]`
+        # / `[R + T]` for 100% single-delegate ML Drift GPU partitioning.
+        start = q_pos[0:1]
+        last_slot = (start + ring_len - 1) % ring_len
+        wrapped_diff = (last_slot + ring_len - slots) % ring_len
+        col_pos = (start - 1) - wrapped_diff  # [R]; < 0 when unwritten/start=0
+        t_range = torch.arange(seq_len, device=device, dtype=torch.int32)
+        cur_pos = start + t_range  # [T]
+        kv_pos_ring = torch.cat([col_pos, cur_pos], dim=0)  # [R + T]
+        sliding_rel_dist = cur_pos.unsqueeze(1) - kv_pos_ring.unsqueeze(0)
+        valid_col = torch.cat(
+            [
+                col_pos >= 0,
+                torch.ones((seq_len,), dtype=torch.bool, device=device),
+            ],
+            dim=0,
+        )
+        valid_ring = (
+            valid_col.unsqueeze(0)
+            & (sliding_rel_dist >= 0)
+            & (sliding_rel_dist < sliding_w)
+        )
+        sliding_valid_rel = valid_ring.view(1, 1, seq_len, ring_len + seq_len)
+        sliding_mask_enforced = torch.where(
+            sliding_valid_rel,
+            torch.zeros((1,), dtype=mask_dtype, device=device),
+            torch.full((1,), -1e4, dtype=mask_dtype, device=device),
+        )
+        sw_m_width = sliding_w + seq_len - 1
+        sliding_gather_idx = (
+            (start - kv_pos_ring + (seq_len - 1))
+            .clamp(0, sw_m_width - 1)
             .to(torch.int32)
         )
-      valid_mask_rel = ((rel_dist >= 0) & (rel_dist < ext)).view(
-          1, 1, seq_len, cache_len
-      )
-      rel_precomputed[ext] = (gather_idx, valid_mask_rel)
 
     return (
         {
             "full_attention": full_mask,
             "sliding_attention": sliding_mask_enforced,
         },
-        rel_dist,
-        rel_precomputed,
+        {
+            "full_attention": full_rel_dist,
+            "sliding_attention": sliding_rel_dist,
+        },
+        {
+            "full_attention": (full_gather_idx, full_valid_rel),
+            "sliding_attention": (sliding_gather_idx, sliding_valid_rel),
+        },
+        sliding_ring_len,
     )
 
   def forward(
@@ -1835,13 +2098,30 @@ class Inkling2LoopStaticTextModel(nn.Module):
     layer_kwargs = dict(kwargs)
     layer_kwargs["log_scale_tau"] = log_scale_tau
 
-    mask_map, rel_dist, rel_precomputed = self._build_masks_and_rel_dist(
-        seq_len=seq_len,
-        position_ids=position_ids,
-        attention_mask=attention_mask,
-        cache=past_key_values,
-        dtype=inputs_embeds.dtype,
+    mask_map, rel_dist_map, rel_precomputed, sliding_ring_len = (
+        self._build_masks_and_rel_dist(
+            seq_len=seq_len,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            cache=past_key_values,
+            dtype=inputs_embeds.dtype,
+        )
     )
+    param_tensor = layer_kwargs.get("param_tensor")
+    if sliding_ring_len is not None and param_tensor is not None:
+      # Precompute ring-clamped param tensors once per forward pass instead of
+      # repeating modulo/clamp/concat across all 40 sliding layers.
+      offset = param_tensor[..., 0:1] % sliding_ring_len
+      active = torch.clamp(param_tensor[..., 1:2], max=sliding_ring_len)
+      active_aligned = torch.clamp(param_tensor[..., 2:3], max=sliding_ring_len)
+      active_past = torch.clamp(param_tensor[..., 0:1], max=sliding_ring_len)
+      rest = param_tensor[..., 3:]
+      layer_kwargs["sliding_param_tensor"] = torch.cat(
+          [offset, active, active_aligned, rest], dim=-1
+      )
+      layer_kwargs["sliding_param_tensor_past"] = torch.cat(
+          [offset, active_past, active_past, rest], dim=-1
+      )
 
     loop_start = self.config.loop_layer_index_start
     loop_end = self.config.loop_layer_index_end
@@ -1871,7 +2151,7 @@ class Inkling2LoopStaticTextModel(nn.Module):
           normed_h_if_boundary=normed_h,
           messages=msgs,
           attention_mask=mask_map[typed_layer.attention_type],
-          relative_distance=rel_dist,
+          relative_distance=rel_dist_map[typed_layer.attention_type],
           position_ids=position_ids,
           valid_mask=valid_mask,
           num_valid_tokens=num_valid_tokens,
@@ -1879,7 +2159,7 @@ class Inkling2LoopStaticTextModel(nn.Module):
           cache_offset=c_offset,
           k_ts_idx=k_ts_idx,
           v_ts_idx=v_ts_idx,
-          precomputed_rel=rel_precomputed[typed_layer.self_attn.rel_extent],
+          precomputed_rel=rel_precomputed[typed_layer.attention_type],
           **layer_kwargs,
       )
       if typed_layer.is_block_boundary:
