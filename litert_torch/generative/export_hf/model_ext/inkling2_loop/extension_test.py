@@ -301,6 +301,51 @@ class Inkling2LoopExtensionTest(absltest.TestCase):
     )
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
+  def test_relative_position_bias_skew_matches_upstream_across_offsets(self):
+    torch.manual_seed(42)
+    cfg = _tiny_config()
+    rel = inkling2_static.Inkling2LoopRelativePositionBias(
+        cfg, num_heads=4, rel_extent=8, log_scaling=False
+    )
+    with torch.no_grad():
+      rel.proj_t.normal_(0.0, 0.2)
+    kv_pos = torch.arange(32, dtype=torch.int32)
+    for seq_len in (1, 4, 10, 16):
+      for start in (0, 3, 12, 32 - seq_len):
+        rel_raw = torch.randn(1, seq_len, 4 * cfg.d_rel)
+        pos = torch.arange(start, start + seq_len, dtype=torch.int32).unsqueeze(
+            0
+        )
+        rel_dist = pos[0].unsqueeze(1) - kv_pos.unsqueeze(0)
+        actual = rel(rel_raw, rel_dist, pos)
+
+        rel_states = rel.norm(rel_raw.view(1, seq_len, 4, cfg.d_rel), pos)
+        rel_logits = (rel_states @ rel.proj_t.T).transpose(1, 2)
+        gather_idx = rel_dist.clamp(0, 7).long().expand(1, 4, seq_len, 32)
+        expected = rel_logits.gather(-1, gather_idx).masked_fill(
+            ((rel_dist < 0) | (rel_dist >= 8)).view(1, 1, seq_len, 32), 0.0
+        )
+        if seq_len == 1:
+          expected = expected.transpose(1, 2)
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+    # Right-padded prefill (`[4, 5, 6, 0, 0]`): valid prefix tokens match exact
+    # upstream values and padded slots remain finite.
+    rel_raw = torch.randn(1, 5, 4 * cfg.d_rel)
+    pos = torch.tensor([[4, 5, 6, 0, 0]], dtype=torch.int32)
+    rel_dist = pos[0].unsqueeze(1) - kv_pos.unsqueeze(0)
+    actual = rel(rel_raw, rel_dist, pos)
+    rel_states = rel.norm(rel_raw.view(1, 5, 4, cfg.d_rel), pos)
+    rel_logits = (rel_states @ rel.proj_t.T).transpose(1, 2)
+    gather_idx = rel_dist.clamp(0, 7).long().expand(1, 4, 5, 32)
+    expected = rel_logits.gather(-1, gather_idx).masked_fill(
+        ((rel_dist < 0) | (rel_dist >= 8)).view(1, 1, 5, 32), 0.0
+    )
+    torch.testing.assert_close(
+        actual[:, :, :3, :], expected[:, :, :3, :], atol=1e-5, rtol=1e-5
+    )
+    self.assertTrue(torch.isfinite(actual).all().item())
+
   def test_dynamic_short_conv_rank4_matches_upstream_5d(self):
     torch.manual_seed(1)
     dconv = inkling2_static.Inkling2LoopDynamicShortConvolution(

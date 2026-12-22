@@ -695,13 +695,31 @@ class Inkling2VisionTest(parameterized.TestCase):
     self.assertEqual(gm.pooling_kernel_size, 2)
     self.assertEqual(gm.max_num_patches, 64)
     self.assertFalse(gm.add_image_end)
+    if "emit_positions" in gm.DESCRIPTOR.fields_by_name:
+      self.assertTrue(gm.emit_positions)
+    if "merge_patches" in gm.DESCRIPTOR.fields_by_name:
+      self.assertTrue(gm.merge_patches)
+    if "normalization_config" in gm.DESCRIPTOR.fields_by_name:
+      self.assertTrue(gm.HasField("normalization_config"))
+      self.assertSequenceEqual(
+          list(gm.normalization_config.mean), [0.5, 0.5, 0.5]
+      )
+      self.assertSequenceEqual(
+          list(gm.normalization_config.std), [0.5, 0.5, 0.5]
+      )
+      self.assertAlmostEqual(
+          gm.normalization_config.rescale_factor, 1.0 / 255.0, places=6
+      )
 
     text_export = exportable_module_config.ExportableModuleConfig(
         model="tiny",
         export_vision_encoder=False,
     )
     text_type = ext.get_llm_model_type_proto(cfg, text_export)
-    self.assertFalse(text_type.generic_model.image_enabled)
+    text_gm = text_type.generic_model
+    self.assertFalse(text_gm.image_enabled)
+    if "normalization_config" in text_gm.DESCRIPTOR.fields_by_name:
+      self.assertFalse(text_gm.HasField("normalization_config"))
 
   def test_end_to_end_multimodal_export_pipeline(self):
     torch.manual_seed(11)

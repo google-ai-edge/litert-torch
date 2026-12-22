@@ -652,19 +652,22 @@ class Inkling2LoopRelativePositionBias(nn.Module):
     rel_logits = F.linear(rel_states.to(self.proj_t.dtype), self.proj_t).float()
 
     if precomputed_rel is not None:
-      flat_idx, valid_mask = precomputed_rel
+      gather_idx, valid_mask = precomputed_rel
     else:
-      clamped = relative_distance.clamp(0, self.rel_extent - 1).to(torch.int32)
       if seq_len == 1:
-        flat_idx = clamped.reshape(-1)
-      else:
-        row_offsets = (
-            torch.arange(
-                seq_len, device=clamped.device, dtype=torch.int32
-            ).unsqueeze(1)
-            * self.rel_extent
+        gather_idx = (
+            relative_distance.clamp(0, self.rel_extent - 1)
+            .to(torch.int32)
+            .reshape(-1)
         )
-        flat_idx = (row_offsets + clamped).reshape(-1)
+      else:
+        # `relative_distance[0] == q_pos[0] - kv_pos` (shape `[S]`).
+        m_width = self.rel_extent + seq_len - 1
+        gather_idx = (
+            (relative_distance[0] + (seq_len - 1))
+            .clamp(0, m_width - 1)
+            .to(torch.int32)
+        )
       valid_dist = (relative_distance >= 0) & (
           relative_distance < self.rel_extent
       )
@@ -674,18 +677,24 @@ class Inkling2LoopRelativePositionBias(nn.Module):
       # 1D gather along axis 3: [1, 1, H, rel_extent] -> [1, 1, H, S].
       # Keep [1, 1, H, S] without an extra transpose; attention reshapes once
       # into [1, K, G, S].
-      position_bias = torch.ops.tfl.gather(rel_logits, flat_idx, 3)
+      position_bias = torch.ops.tfl.gather(rel_logits, gather_idx, 3)
       valid_mask = valid_mask.view(1, 1, 1, cache_len)
     else:
-      # Flatten `[T, rel_extent, H]` -> `[T * rel_extent, H]`, 1D gather along
-      # axis 0 -> `[T * S, H]` -> `[1, H, T, S]`.
-      rel_flat = rel_logits.transpose(2, 3).reshape(
-          seq_len * self.rel_extent, self.num_heads
-      )
-      gathered = torch.ops.tfl.gather(rel_flat, flat_idx, 0)
-      position_bias = gathered.view(
-          1, seq_len, cache_len, self.num_heads
-      ).permute(0, 3, 1, 2)
+      # Zero-chunk Transformer-XL relative skew for contiguous prefill
+      # (`q_pos[t] = q_pos[0] + t`): shift row `t` left by `t` inside
+      # `[1, H, T, E + T - 1]` by swapping `(T, M) -> (M, T)` so appending `T`
+      # trailing zeros adds 1 row (max dim `E + T`, well below WebGPU's 65,535
+      # workgroup cap), re-wrapping at stride `M + 1`, and running a single 1D
+      # axis-3 gather (`[S]`, not `[T * S]`) directly into `[1, H, T, S]`.
+      m_width = self.rel_extent + seq_len - 1
+      x = rel_logits.transpose(1, 2)  # [B, H, T, E]
+      y = F.pad(x, (seq_len - 1, 0))  # [B, H, T, M]
+      y = y.reshape(batch_size, self.num_heads, m_width, seq_len)
+      y = F.pad(y, (0, 0, 0, 1))  # [B, H, M + 1, T]
+      shifted = y.reshape(
+          batch_size, self.num_heads, seq_len, m_width + 1
+      )[..., :m_width]
+      position_bias = torch.ops.tfl.gather(shifted, gather_idx, 3)
 
     return torch.where(
         valid_mask, position_bias, torch.zeros_like(position_bias)
@@ -1753,28 +1762,26 @@ class Inkling2LoopStaticTextModel(nn.Module):
         base_sliding,
     )
 
-    # Precompute 1D gather indices and valid masks once per unique rel_extent
-    # instead of repeating across all 48 logical attention layers.
+    # Precompute 1D gather indices (length `S`) and valid masks once per unique
+    # rel_extent instead of repeating across all 48 logical attention layers.
     rel_precomputed: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-    row_offsets_base = (
-        torch.arange(seq_len, device=device, dtype=torch.int32).unsqueeze(1)
-        if seq_len > 1
-        else None
-    )
     for ext in {
         int(self.config.sliding_window_size),
         int(self.config.rel_extent),
     }:
-      clamped = rel_dist.clamp(0, ext - 1).to(torch.int32)
       if seq_len == 1:
-        flat_idx = clamped.reshape(-1)
+        gather_idx = rel_dist.clamp(0, ext - 1).to(torch.int32).reshape(-1)
       else:
-        assert row_offsets_base is not None
-        flat_idx = (row_offsets_base * ext + clamped).reshape(-1)
+        m_width = ext + seq_len - 1
+        gather_idx = (
+            (q_pos[0] - kv_pos + (seq_len - 1))
+            .clamp(0, m_width - 1)
+            .to(torch.int32)
+        )
       valid_mask_rel = ((rel_dist >= 0) & (rel_dist < ext)).view(
           1, 1, seq_len, cache_len
       )
-      rel_precomputed[ext] = (flat_idx, valid_mask_rel)
+      rel_precomputed[ext] = (gather_idx, valid_mask_rel)
 
     return (
         {

@@ -69,9 +69,7 @@ def populate_inkling2_generic_model(
         "add_image_end",
         "emit_positions",
         "merge_patches",
-        "normalization_mean",
-        "normalization_std",
-        "normalization_rescale_factor",
+        "normalization_config",
     ):
       if clear_field in field_names:
         gm.ClearField(clear_field)
@@ -97,14 +95,12 @@ def populate_inkling2_generic_model(
     setattr(gm, "emit_positions", True)
   if "merge_patches" in field_names:
     setattr(gm, "merge_patches", True)
-  if "normalization_mean" in field_names:
-    gm.ClearField("normalization_mean")
-    getattr(gm, "normalization_mean").extend([0.5, 0.5, 0.5])
-  if "normalization_std" in field_names:
-    gm.ClearField("normalization_std")
-    getattr(gm, "normalization_std").extend([0.5, 0.5, 0.5])
-  if "normalization_rescale_factor" in field_names:
-    setattr(gm, "normalization_rescale_factor", 1.0 / 255.0)
+  if "normalization_config" in field_names:
+    gm.ClearField("normalization_config")
+    norm_cfg = gm.normalization_config
+    norm_cfg.mean.extend([0.5, 0.5, 0.5])
+    norm_cfg.std.extend([0.5, 0.5, 0.5])
+    norm_cfg.rescale_factor = 1.0 / 255.0
   return gm
 
 
