@@ -40,6 +40,7 @@ from litert_torch.generative.export_hf.model_ext.kokoro_tts import extension as 
 from litert_torch.generative.export_hf.model_ext.lfm2 import extension as lfm2_ext
 from litert_torch.generative.export_hf.model_ext.lfm2_vl import extension as lfm2_vl_ext
 from litert_torch.generative.export_hf.model_ext.lfm3 import extension as lfm3_ext
+from litert_torch.generative.export_hf.model_ext.minicpm5_moe import extension as minicpm5_moe_ext
 from litert_torch.generative.export_hf.model_ext.minicpm_o import extension as minicpm_o_ext
 from litert_torch.generative.export_hf.model_ext.moonshine import extension as moonshine_ext
 from litert_torch.generative.export_hf.model_ext.nemotron_h import extension as nemotron_h_ext
@@ -66,6 +67,7 @@ Lfm2Extension = lfm2_ext.Lfm2Extension
 Lfm2VlExtension = lfm2_vl_ext.Lfm2VlExtension
 Lfm3Extension = lfm3_ext.Lfm3Extension
 MiniCpm5Extension = minicpm_o_ext.MiniCpm5Extension
+MiniCpm5MoeExtension = minicpm5_moe_ext.MiniCpm5MoeExtension
 MiniCpmOExtension = minicpm_o_ext.MiniCpmOExtension
 MoonshineExtension = moonshine_ext.MoonshineExtension
 NemotronHExtension = nemotron_h_ext.NemotronHExtension
