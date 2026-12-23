@@ -322,6 +322,46 @@ class AttentionTest(parameterized.TestCase):
           attention_kv_block_size=16,
       )
 
+  @parameterized.named_parameters(
+      ("non_divisible_gqa", 64, 128, 4, 2, 26, None, None),
+      ("with_softcap", 64, 32, 2, 2, 10, 30.0, None),
+      ("combined_query_and_kv_block", 64, 32, 2, 2, 10, None, 16),
+      ("decode_noop", 64, 1, 4, 2, 26, None, None),
+  )
+  def test_query_block_matches_untiled(
+      self, cache_len, seq_len, g, kv_heads, q_block, softcap, kv_block
+  ):
+    q, k, v, mask = _inputs(
+        cache_len, seq_len, g, kv_heads, 8, 12, -100.0, torch.float32
+    )
+    query = q.reshape(1, kv_heads * g, seq_len, 8)
+    module = torch.nn.Module()
+    module.num_key_value_groups = g
+
+    ref, _ = attention.split_cache_attention(
+        module,
+        query,
+        k,
+        v,
+        mask,
+        k_ts_idx=2,
+        v_ts_idx=3,
+        softcap=softcap,
+    )
+    kwargs = dict(
+        k_ts_idx=2,
+        v_ts_idx=3,
+        softcap=softcap,
+        attention_query_block_size=q_block,
+    )
+    if kv_block is not None:
+      kwargs["attention_kv_block_size"] = kv_block
+      kwargs["attention_kv_block_cache_length"] = cache_len
+    tiled, _ = attention.split_cache_attention(
+        module, query, k, v, mask, **kwargs
+    )
+    torch.testing.assert_close(tiled, ref, rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
   googletest.main()
