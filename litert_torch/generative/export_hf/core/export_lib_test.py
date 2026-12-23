@@ -25,6 +25,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 
 from litert_torch.generative.export_hf.core import export_lib
+from litert_torch.generative.export_hf.core import prefill_logits
 
 
 class ExportLibTest(parameterized.TestCase):
@@ -441,8 +442,10 @@ class ExportLibTest(parameterized.TestCase):
       "litert_torch.generative.export_hf.core.export_lib.model_ext_patches"
       ".get_patch_context"
   )
+  @mock.patch.object(prefill_logits, "remove_from_model")
   def test_export_signature_naming(
       self,
+      mock_remove_logits,
       mock_patch_context,
       mock_converter_cls,
       mock_get_cls,
@@ -510,12 +513,36 @@ class ExportLibTest(parameterized.TestCase):
     config_multi = export_lib.exportable_module_config.ExportableModuleConfig(
         model="dummy_model",
         cache_lengths=[1024, 2048],
-        quantization_recipe=None,
+        use_short_conv_composite=True,
+        quantization_recipe="dynamic_wi8_afp32",
         work_dir=self.test_dir,
     )
 
-    export_lib.export_text_prefill_decode_model(
-        mock_artifacts, config_multi, export_lib.ExportedModelArtifacts()
+    quantized = os.path.join(self.test_dir, "quantized.tflite")
+    extension = mock.MagicMock()
+
+    def postprocess(path, model_config, config):
+      self.assertEqual(path, quantized)
+      mock_remove_logits.assert_not_called()
+      self.assertIs(config.prefill_logits, True)
+      return path + ".postprocessed"
+
+    extension.postprocess_prefill_decode_model.side_effect = postprocess
+    with mock.patch.object(
+        export_lib, "_quantize_and_cleanup", return_value=quantized
+    ) as quantize, mock.patch.object(
+        export_lib.model_ext_extension,
+        "resolve_model_extension",
+        return_value=extension,
+    ):
+      artifacts = export_lib.export_text_prefill_decode_model(
+          mock_artifacts, config_multi, export_lib.ExportedModelArtifacts()
+      )
+    self.assertEqual(
+        quantize.call_args.args[1], config_multi.quantization_recipe
+    )
+    self.assertEqual(
+        artifacts.prefill_decode_model_path, quantized + ".postprocessed"
     )
 
     expected_sigs_multi = []
@@ -523,6 +550,7 @@ class ExportLibTest(parameterized.TestCase):
       for length in config_multi.prefill_lengths:
         expected_sigs_multi.append(f"prefill_{length}_cache_{cache_len}")
       expected_sigs_multi.append(f"decode_cache_{cache_len}")
+    mock_remove_logits.assert_not_called()
     self.assertEqual(added_signatures, expected_sigs_multi)
 
   @mock.patch(
