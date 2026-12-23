@@ -133,9 +133,8 @@ def npu_quantize(
       cfg,
       quant_func,
       overrides,
+      name_map={"quantization_recipe": "srq_quantization_recipe"},
   )
-  if "quantization_recipe" not in overrides:
-    bound_args.pop("quantization_recipe", None)
   quant_func(**bound_args)
 
 
