@@ -1,0 +1,176 @@
+[
+ {
+  "regex": ".*",
+  "operation": "*",
+  "algorithm_key": "min_max_uniform_quantize",
+  "op_config": {
+   "weight_tensor_config": {
+    "num_bits": 8,
+    "symmetric": true,
+    "granularity": "CHANNELWISE",
+    "dtype": "INT"
+   },
+   "compute_precision": "INTEGER",
+   "explicit_dequantize": false,
+   "skip_checks": false,
+   "min_weight_elements": 0
+  }
+ },
+ {
+  "regex": ".*",
+  "operation": "CUSTOM_OP",
+  "algorithm_key": "OCTAV",
+  "op_config": {
+   "weight_tensor_config": {
+    "num_bits": 4,
+    "symmetric": true,
+    "granularity": "CHANNELWISE",
+    "dtype": "INT",
+    "quantized_dimensions": [
+     0,
+     1
+    ]
+   },
+   "compute_precision": "INTEGER",
+   "explicit_dequantize": false,
+   "skip_checks": false,
+   "min_weight_elements": 0
+  }
+ },
+ {
+  "regex": "^[^;]*(layers\\.|layers/|DecoderLayer_)[0-9]+[./][^;]*(^|[_./|])(input_mix_weight_down|input_mix_down_inject|input_mix_weight_up)([_.;/|]|$)",
+  "operation": "FULLY_CONNECTED",
+  "algorithm_key": "OCTAV",
+  "op_config": {
+   "weight_tensor_config": {
+    "num_bits": 4,
+    "symmetric": true,
+    "granularity": "BLOCKWISE_32",
+    "dtype": "INT"
+   },
+   "compute_precision": "INTEGER",
+   "explicit_dequantize": false,
+   "skip_checks": false,
+   "min_weight_elements": 0
+  }
+ },
+ {
+  "regex": "^[^;]*hyper_connection_mixer[^;]*(input_mix_weight_down|input_mix_down_inject|input_mix_weight_up)",
+  "operation": "FULLY_CONNECTED",
+  "algorithm_key": "OCTAV",
+  "op_config": {
+   "weight_tensor_config": {
+    "num_bits": 4,
+    "symmetric": true,
+    "granularity": "BLOCKWISE_32",
+    "dtype": "INT"
+   },
+   "compute_precision": "INTEGER",
+   "explicit_dequantize": false,
+   "skip_checks": false,
+   "min_weight_elements": 0
+  }
+ },
+ {
+  "regex": ".*",
+  "operation": "EMBEDDING_LOOKUP",
+  "algorithm_key": "OCTAV",
+  "op_config": {
+   "weight_tensor_config": {
+    "num_bits": 4,
+    "symmetric": true,
+    "granularity": "BLOCKWISE_32",
+    "dtype": "INT"
+   },
+   "compute_precision": "INTEGER",
+   "explicit_dequantize": false,
+   "skip_checks": false,
+   "min_weight_elements": 0
+  }
+ },
+ {
+  "regex": "^[^;]*(layers\\.|DecoderLayer_)(0|1|2|4|5|6|8|9|10|12|13|14|16|17|18|20|21|22|24|25|26|28|29|30|32|33|34|36|37|38)[./][^;]*(^|[_./])(in_proj_qkv)([_.;/]|$)",
+  "operation": "FULLY_CONNECTED",
+  "algorithm_key": "OCTAV",
+  "op_config": {
+   "weight_tensor_config": {
+    "num_bits": 4,
+    "symmetric": true,
+    "granularity": "BLOCKWISE_32",
+    "dtype": "INT"
+   },
+   "compute_precision": "INTEGER",
+   "explicit_dequantize": false,
+   "skip_checks": false,
+   "min_weight_elements": 0
+  }
+ },
+ {
+  "regex": "^[^;]*(layers\\.|DecoderLayer_)(0|1|2|4|5|6|8|9|10|12|13|14|16|17|18|20|21|22|24|25|26|28|29|30|32|33|34|36|37|38)[./][^;]*(^|[_./])(in_proj_zba|in_proj_z)([_.;/]|$)",
+  "operation": "FULLY_CONNECTED",
+  "algorithm_key": "OCTAV",
+  "op_config": {
+   "weight_tensor_config": {
+    "num_bits": 4,
+    "symmetric": true,
+    "granularity": "BLOCKWISE_32",
+    "dtype": "INT"
+   },
+   "compute_precision": "INTEGER",
+   "explicit_dequantize": false,
+   "skip_checks": false,
+   "min_weight_elements": 0
+  }
+ },
+ {
+  "regex": "^[^;]*(layers\\.|DecoderLayer_)(0|1|2|4|5|6|8|9|10|12|13|14|16|17|18|20|21|22|24|25|26|28|29|30|32|33|34|36|37|38)[./][^;]*(^|[_./])(out_proj)([_.;/]|$)",
+  "operation": "FULLY_CONNECTED",
+  "algorithm_key": "OCTAV",
+  "op_config": {
+   "weight_tensor_config": {
+    "num_bits": 4,
+    "symmetric": true,
+    "granularity": "BLOCKWISE_32",
+    "dtype": "INT"
+   },
+   "compute_precision": "INTEGER",
+   "explicit_dequantize": false,
+   "skip_checks": false,
+   "min_weight_elements": 0
+  }
+ },
+ {
+  "regex": "^[^;]*(layers\\.|DecoderLayer_)(3|7|11|15|19|23|27|31|35|39)[./][^;]*(^|[_./])(qkv_proj|q_proj|k_proj|v_proj)([_.;/]|$)",
+  "operation": "FULLY_CONNECTED",
+  "algorithm_key": "OCTAV",
+  "op_config": {
+   "weight_tensor_config": {
+    "num_bits": 4,
+    "symmetric": true,
+    "granularity": "BLOCKWISE_32",
+    "dtype": "INT"
+   },
+   "compute_precision": "INTEGER",
+   "explicit_dequantize": false,
+   "skip_checks": false,
+   "min_weight_elements": 0
+  }
+ },
+ {
+  "regex": "^[^;]*(layers\\.|DecoderLayer_)(3|7|11|15|19|23|27|31|35|39)[./][^;]*(^|[_./])(o_proj)([_.;/]|$)",
+  "operation": "FULLY_CONNECTED",
+  "algorithm_key": "OCTAV",
+  "op_config": {
+   "weight_tensor_config": {
+    "num_bits": 4,
+    "symmetric": true,
+    "granularity": "BLOCKWISE_32",
+    "dtype": "INT"
+   },
+   "compute_precision": "INTEGER",
+   "explicit_dequantize": false,
+   "skip_checks": false,
+   "min_weight_elements": 0
+  }
+ }
+]

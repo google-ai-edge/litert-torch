@@ -87,6 +87,10 @@ setup(
         "litert_torch.generative.export_hf.model_ext.inkling2_loop": [
             "recipes/*.json",
         ],
+        "litert_torch.generative.export_hf.model_ext.qwen4": [
+            "LlmMetadataProto.pbtext",
+            "recipes/*.json",
+        ],
     },
     python_requires=">=3.11",
     install_requires=[
