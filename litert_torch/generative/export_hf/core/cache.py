@@ -821,6 +821,10 @@ class LiteRTLMConvCacheLayer(
         "conv",
         "linear_attention",
     ), f"Unsupported layer type: {layer_type}"
+    # Avoid a duplicate `layer_type` keyword below: some callers (e.g.
+    # `split_cache.cache.LiteRTLMSplitCache.create_from_config`) already pass
+    # `layer_type` through `kwargs`.
+    kwargs.pop("layer_type", None)
     batch_size = kwargs.pop("batch_size", export_config.batch_size)
     # Conv state follows the KV cache dtype (float16 with
     # `experimental_use_fp16`, else the model dtype).

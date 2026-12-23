@@ -20,10 +20,12 @@ from litert_torch.generative.export_hf.core import attention as _
 from litert_torch.generative.export_hf.core import exportable_module
 from litert_torch.generative.export_hf.core import utils
 from litert_torch.generative.export_hf.core.external_emb import exportable_module as external_emb_module
+from litert_torch.generative.export_hf.core.external_rope.preprocess_model import RotaryPositionEmbeddingInjector
 from litert_torch.generative.export_hf.core.split_cache import attention as _
 from litert_torch.generative.export_hf.core.split_cache import exportable_module as split_cache_module
 from litert_torch.generative.export_hf.model_ext.qwen3_5 import patch as qwen3_5_patch
 from litert_torch.generative.export_hf.model_ext.qwen3_5.modeling_qwen3_5_static import Qwen3_5StaticForCausalLM
+from litert_torch.generative.export_hf.model_ext.qwen3_5.modeling_qwen3_5_static import Qwen3_5StaticRotaryEmbedding
 import torch
 import torch.nn as nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
@@ -49,6 +51,23 @@ def create_qwen3_5_attention_mask(
         torch.zeros((1,), dtype=dtype, device=device),
         torch.full((1,), -1e38, dtype=dtype, device=device),
     )
+
+
+def valid_mask_from_split_mask(
+    embeddings: torch.Tensor, mask: Dict[str, torch.Tensor]
+) -> torch.Tensor:
+  """Returns a float [1, T] valid mask from the split mask.
+
+  The mask is read from the diagonal of the split mask's right [T, T] block.
+  """
+  seq_len = embeddings.shape[1]
+  right = mask["global"][0, 0, :, -seq_len:]
+  # Stride T+1 on the flattened block picks the diagonal; avoids eye's
+  # int64/ui8 Equal.
+  diag = right.reshape(-1)[:: seq_len + 1]
+  # Diagonal is 0.0 for real tokens and <= -1 for padding; fp32 arithmetic, no
+  # bool.
+  return (1.0 + diag).clamp(0.0, 1.0).to(torch.float32).unsqueeze(0)
 
 
 class Qwen3_5StaticModelHFWrapper(nn.Module):
@@ -267,11 +286,66 @@ class LiteRTExportableModuleForQwen3_5GenerateExternalEmbedder(
     )
 
 
-class LiteRTSplitCacheExportableModuleForQwen3_5Prefill(Qwen3_5ExportableMixin, split_cache_module.LiteRTSplitCacheExportableModuleForDecoderOnlyLMPrefill):
-    def get_sample_inputs(self, model_config: Any, **kwargs: Any) -> Dict[str, Any]:
-        return self._update_sample_masks(super().get_sample_inputs(model_config, **kwargs))
+class Qwen3_5SplitCacheMixin:
+  """Feeds external partial-RoPE pos_emb and valid_mask to the static model."""
+
+  def __init__(self, *args: Any, **kwargs: Any):
+    super().__init__(*args, **kwargs)
+    # Base class only injects the HF model; the static copy keeps its own RoPE.
+    lm = self.model.static_model.model
+    self._rotary_dim = (
+        2 * Qwen3_5StaticRotaryEmbedding(lm.config).inv_freq.shape[-1]
+    )
+    if not isinstance(lm.rotary_emb, RotaryPositionEmbeddingInjector):
+      lm.rotary_emb = RotaryPositionEmbeddingInjector(lm.config)
+
+  def _get_input(self, batch_size, input_length, cache_length):
+    inputs = super()._get_input(batch_size, input_length, cache_length)
+    # cos/sin width is rotary_dim (head_dim * partial_rotary_factor), not
+    # head_dim.
+    for key in ("cos", "sin"):
+      old = inputs["pos_emb"][key]
+      inputs["pos_emb"][key] = torch.ones(
+          (*old.shape[:-1], self._rotary_dim),
+          dtype=old.dtype,
+          device=old.device,
+      )
+    return inputs
+
+  def adapt_inputs(self, embeddings, pos_emb, mask, kv_cache):
+    ret = super().adapt_inputs(embeddings, pos_emb, mask, kv_cache)
+    dtype = ret["inputs_embeds"].dtype
+    self.model.static_model.model.rotary_emb.data = (
+        pos_emb["cos"].permute(0, 2, 1, 3).squeeze(0).to(dtype),
+        pos_emb["sin"].permute(0, 2, 1, 3).squeeze(0).to(dtype),
+    )
+    ret["valid_mask"] = valid_mask_from_split_mask(embeddings, mask)
+    return ret
 
 
-class LiteRTSplitCacheExportableModuleForQwen3_5Generate(Qwen3_5ExportableMixin, split_cache_module.LiteRTSplitCacheExportableModuleForDecoderOnlyLMGenerate):
-    def get_sample_inputs(self, model_config: Any, **kwargs: Any) -> Dict[str, Any]:
-        return self._update_sample_masks(super().get_sample_inputs(model_config, **kwargs))
+class LiteRTSplitCacheExportableModuleForQwen3_5Prefill(
+    Qwen3_5SplitCacheMixin,
+    Qwen3_5ExportableMixin,
+    split_cache_module.LiteRTSplitCacheExportableModuleForDecoderOnlyLMPrefill,
+):
+
+  def get_sample_inputs(
+      self, model_config: Any, **kwargs: Any
+  ) -> Dict[str, Any]:
+    return self._update_sample_masks(
+        super().get_sample_inputs(model_config, **kwargs)
+    )
+
+
+class LiteRTSplitCacheExportableModuleForQwen3_5Generate(
+    Qwen3_5SplitCacheMixin,
+    Qwen3_5ExportableMixin,
+    split_cache_module.LiteRTSplitCacheExportableModuleForDecoderOnlyLMGenerate,
+):
+
+  def get_sample_inputs(
+      self, model_config: Any, **kwargs: Any
+  ) -> Dict[str, Any]:
+    return self._update_sample_masks(
+        super().get_sample_inputs(model_config, **kwargs)
+    )
