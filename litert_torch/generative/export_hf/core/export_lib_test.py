@@ -633,6 +633,143 @@ class ExportLibTest(parameterized.TestCase):
     self.assertEqual(os.path.exists(unquantized_path), keep_temporary_files)
     self.assertTrue(os.path.exists(quantized_path))
 
+  @parameterized.named_parameters(
+      ("weight_only_wi8", "weight_only_wi8_afp32"),
+      ("weight_only_wi4", "weight_only_wi4_afp32"),
+  )
+  def test_export_embedder_model_weight_only_skips_dequantize(
+      self, recipe_name
+  ):
+    from ai_edge_litert import interpreter as interpreter_lib
+    from ai_edge_litert import schema_py_generated as schema_fb
+    from ai_edge_litert.tools import flatbuffer_utils
+    import numpy as np
+    import torch
+    import transformers
+
+    class _DummyLM(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self._embed = torch.nn.Embedding(4096, 128)
+
+      def get_input_embeddings(self):
+        return self._embed
+
+    torch.manual_seed(0)
+    model = _DummyLM().eval()
+    model_cfg = transformers.PretrainedConfig(
+        model_type="llama", vocab_size=4096, hidden_size=128
+    )
+    source_artifacts = export_lib.SourceModelArtifacts(
+        model=model,
+        model_config=model_cfg,
+        text_model_config=model_cfg,
+        tokenizer=None,
+    )
+    export_config = export_lib.exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        work_dir=self.test_dir,
+        use_v2=False,
+        prefill_lengths=[4],
+        single_token_embedder=False,
+        quantization_recipe=recipe_name,
+    )
+
+    exported = export_lib.export_embedder_model(
+        source_artifacts, export_config, export_lib.ExportedModelArtifacts()
+    )
+    self.assertIsNotNone(exported.embedder_model_path)
+    assert exported.embedder_model_path is not None
+    self.assertTrue(os.path.isfile(exported.embedder_model_path))
+
+    fb = flatbuffer_utils.read_model(exported.embedder_model_path)
+    self.assertLen(fb.subgraphs, 2)
+    for sg in fb.subgraphs:
+      op_codes = [
+          flatbuffer_utils.get_builtin_code_from_operator_code(
+              fb.operatorCodes[op.opcodeIndex]
+          )
+          for op in sg.operators
+      ]
+      self.assertNotIn(schema_fb.BuiltinOperator.DEQUANTIZE, op_codes)
+      self.assertIn(schema_fb.BuiltinOperator.EMBEDDING_LOOKUP, op_codes)
+
+    interp = interpreter_lib.Interpreter(
+        model_path=exported.embedder_model_path
+    )
+    decode_runner = interp.get_signature_runner("decode_embedder")
+    out = decode_runner(token_ids=np.array([[3]], dtype=np.int32))["embeddings"]
+    self.assertEqual(out.shape, (1, 1, 128))
+
+  def test_export_additional_models_per_layer_embedder_skips_dequantize(self):
+    from ai_edge_litert import schema_py_generated as schema_fb
+    from ai_edge_litert.tools import flatbuffer_utils
+    import torch
+    import transformers
+
+    class _DummyPerLayerModel(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.ple = torch.nn.Embedding(64, 32)
+
+    class _DummyPerLayerExportable(torch.nn.Module):
+
+      def __init__(self, model):
+        super().__init__()
+        self.ple = model.ple
+
+      def forward(self, token_ids):
+        return {"per_layer_embeddings": self.ple(token_ids)}
+
+      def get_sample_inputs(self, text_model_config, export_config):
+        del text_model_config, export_config
+        return {
+            "decode_per_layer_embedder": (
+                {"token_ids": torch.ones((1, 1), dtype=torch.int32)},
+                {},
+            )
+        }
+
+    torch.manual_seed(0)
+    model_cfg = transformers.PretrainedConfig(
+        model_type="gemma4", vocab_size=64, hidden_size=32
+    )
+    source_artifacts = export_lib.SourceModelArtifacts(
+        model=_DummyPerLayerModel().eval(),
+        model_config=model_cfg,
+        text_model_config=model_cfg,
+        tokenizer=None,
+    )
+    export_config = export_lib.exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        work_dir=self.test_dir,
+        use_v2=False,
+        quantization_recipe="weight_only_wi8_afp32",
+    )
+
+    exported = export_lib.export_additional_models_impl(
+        "per_layer_embedder",
+        _DummyPerLayerExportable,
+        source_artifacts,
+        export_config,
+        export_lib.ExportedModelArtifacts(),
+    )
+    self.assertIsNotNone(exported.additional_model_paths)
+    assert exported.additional_model_paths is not None
+    ple_path = exported.additional_model_paths["per_layer_embedder"]
+    fb = flatbuffer_utils.read_model(ple_path)
+    op_codes = [
+        flatbuffer_utils.get_builtin_code_from_operator_code(
+            fb.operatorCodes[op.opcodeIndex]
+        )
+        for sg in fb.subgraphs
+        for op in sg.operators
+    ]
+    self.assertNotIn(schema_fb.BuiltinOperator.DEQUANTIZE, op_codes)
+    self.assertIn(schema_fb.BuiltinOperator.EMBEDDING_LOOKUP, op_codes)
+
 
 if __name__ == "__main__":
   absltest.main()
