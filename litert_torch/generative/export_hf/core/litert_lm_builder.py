@@ -260,6 +260,100 @@ def _tokenizer_prepends_bos(tokenizer, chat_template=None) -> bool:
 
 _DEFAULT_TOP_P_FALLBACK_K = 50
 
+_KNOWN_THOUGHT_CHANNEL_MARKERS: tuple[tuple[str, str], ...] = (
+    ('<think>', '</think>'),
+    ('[THINK]', '[/THINK]'),
+)
+
+_THINKING_TEMPLATE_HINT_RE = re.compile(
+    r'\b(?:enable_thinking|reasoning_content)\b'
+)
+
+
+def _populate_thought_channel(
+    tokenizer: Any,
+    export_config: exportable_module.ExportableModuleConfig,
+    chat_templates: tuple[tuple, tuple, tuple] | str | None,  # pylint: disable=g-bare-generic
+    llm_metadata: llm_metadata_pb2.LlmMetadata,
+    *,
+    original_chat_template: str | None = None,
+) -> None:
+  """Populates `llm_metadata.channels` with a `thought` channel when applicable.
+
+  Precedence:
+  1. Explicit `export_config.thought_channel_start` and
+     `export_config.thought_channel_end` (replaces an existing `thought`
+     channel or appends one).
+  2. Any channels already populated by a model-specific metadata builder.
+  3. Automatic detection of known thought markers (`<think>`/`</think>`,
+     `[THINK]`/`[/THINK]`) from the bundled jinja template, or from
+     `tokenizer.chat_template` and structured prompt parts when
+     `use_jinja_template=False`.
+
+  Logs a warning if no channel is declared but the chat template references
+  thinking/reasoning variables.
+  """
+  start = export_config.thought_channel_start
+  end = export_config.thought_channel_end
+  if start is not None or end is not None:
+    if (
+        not isinstance(start, str)
+        or not isinstance(end, str)
+        or not start
+        or not end
+    ):
+      raise ValueError(
+          'thought_channel_start and thought_channel_end must both be '
+          f'non-empty strings, got start={start!r}, end={end!r}.'
+      )
+    for existing in llm_metadata.channels:
+      if existing.channel_name == 'thought':
+        existing.start = start
+        existing.end = end
+        return
+    channel = llm_metadata.channels.add()
+    channel.channel_name = 'thought'
+    channel.start = start
+    channel.end = end
+    return
+
+  if llm_metadata.channels:
+    return
+
+  if original_chat_template is not None:
+    template_source = original_chat_template
+  elif isinstance(chat_templates, str):
+    template_source = chat_templates
+  else:
+    template_source = getattr(tokenizer, 'chat_template', None)
+
+  candidate_texts: list[str] = []
+  if isinstance(template_source, str):
+    candidate_texts.append(template_source)
+  if isinstance(chat_templates, tuple):
+    for role_parts in chat_templates:
+      if isinstance(role_parts, (tuple, list)):
+        for part in role_parts:
+          if isinstance(part, str) and part:
+            candidate_texts.append(part)
+
+  for marker_start, marker_end in _KNOWN_THOUGHT_CHANNEL_MARKERS:
+    if any(marker_start in text for text in candidate_texts):
+      channel = llm_metadata.channels.add()
+      channel.channel_name = 'thought'
+      channel.start = marker_start
+      channel.end = marker_end
+      return
+
+  if isinstance(template_source, str) and _THINKING_TEMPLATE_HINT_RE.search(
+      template_source
+  ):
+    logging.warning(
+        'Chat template references thinking/reasoning, but no thought channel'
+        ' was declared in LlmMetadata.channels. Pass thought_channel_start and'
+        ' thought_channel_end to declare custom markers explicitly.'
+    )
+
 
 def _parse_valid_top_k(value: Any) -> int | None:
   if (
@@ -698,12 +792,13 @@ def build_llm_metadata(
         llm_metadata,
     )
   # Check thinking channel is properly set up.
-  if isinstance(chat_templates, str):
-    if '<think>' in chat_templates and not llm_metadata.channels:
-      channel = llm_metadata.channels.add()
-      channel.channel_name = 'thought'
-      channel.start = '<think>'
-      channel.end = '</think>'
+  _populate_thought_channel(
+      tokenizer,
+      export_config,
+      chat_templates,
+      llm_metadata,
+      original_chat_template=original_chat_template,
+  )
 
   return llm_metadata
 
