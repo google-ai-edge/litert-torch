@@ -198,8 +198,8 @@ class Gemma4ExportableModuleTest(parameterized.TestCase):
         self.assertIn("activations", out)
         self.assertIn("verify", sample_inputs)
         verify_inputs, _ = sample_inputs["verify"]
-        if "param_tensor" not in verify_inputs:
-          verify_inputs["param_tensor"] = decode_inputs["param_tensor"]
+        self.assertEqual(verify_inputs["param_tensor"].shape, (1, 1, 1, 7))
+        self.assertEqual(verify_inputs["local_mask"].shape, (1, 1, 3, 32))
         verify_out = gen_mod(**verify_inputs)
         self.assertEqual(verify_out["activations"].shape, (1, 3, 32))
       else:

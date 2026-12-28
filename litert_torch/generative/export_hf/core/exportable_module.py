@@ -375,6 +375,12 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
   def get_sample_kv_cache(self, model_config):
     """Returns the input sample KV cache for the model."""
     export_config = self.export_config
+    cache_kwargs = {}
+    kv_cache_scales = export_config.kv_cache_scales
+    if kv_cache_scales:
+      # Static INT8 KV caches for the listed layers; the rest stay float.
+      # `ExportableModuleConfig` has checked the export options.
+      cache_kwargs["kv_cache_quant_config"] = dict(kv_cache_scales)
     kv_cache = kv_cache_lib.CACHE_REGISTRY[
         export_config.cache_implementation  # pyrefly: ignore[bad-index]
     ].create_from_config(
@@ -382,7 +388,21 @@ class LiteRTExportableModuleForDecoderOnlyLM(ExportableModuleBase):
         export_config,
         batch_size=export_config.batch_size,
         cache_length=export_config.cache_length,
+        **cache_kwargs,
     )
+    if kv_cache_scales:
+      not_quantized = [
+          layer_index
+          for layer_index in sorted(kv_cache_scales)
+          if layer_index >= len(kv_cache.layers)
+          or getattr(kv_cache.layers[layer_index], "kv_scale_k", None) is None
+          or getattr(kv_cache.layers[layer_index], "kv_scale_v", None) is None
+      ]
+      if not_quantized:
+        raise ValueError(
+            "KV scales were given for layers that have no quantizable KV"
+            f" cache: {not_quantized}."
+        )
     # Sample cache must live on the model's device (`meta` for V2 export).
     kv_cache = kv_cache.to(self.device)
     inputs = {"kv_cache": kv_cache}
@@ -661,10 +681,23 @@ class LiteRTExportableModuleForDecoderOnlyLMGenerate(
           ),
       }
       if ring_buffer_size is not None and has_sliding:
+        # With GPU composites the runtime drives `verify` like a decode step
+        # of `verify_length` rows: the rows are written into the ring first
+        # and then attend over it, so the local mask is as wide as the ring.
+        # Without them the rows attend over the old ring plus themselves.
+        local_mask_length = (
+            ring_buffer_size
+            if export_config.apply_gpu_composites
+            else ring_buffer_size + verify_length
+        )
         inputs["local_mask"] = torch.ones(
-            (1, 1, verify_length, ring_buffer_size + verify_length),
+            (1, 1, verify_length, local_mask_length),
             dtype=torch.bool if use_bool_mask else torch.float32,
             device=device,
+        )
+      if export_config.apply_gpu_composites:
+        inputs["param_tensor"] = torch.ones(
+            (1, 1, 1, 7), dtype=torch.int32, device=device
         )
       inputs.update(kv_cache_inputs)
       if export_config.cache_length_dim is not None:

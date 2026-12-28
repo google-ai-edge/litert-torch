@@ -88,6 +88,32 @@ def _get_slice_indices(
   return slice_indices
 
 
+def _check_float_cache_write(kwargs: Mapping[str, Any]) -> None:
+  """Rejects an unquantized write into a statically quantized KV cache.
+
+  Only `odml.cache_update` quantizes the new K/V with the layer's scales. The
+  plain `dynamic_update_slice` and ring buffer blend paths store the float
+  values as they are, which would silently corrupt an integer cache.
+
+  Args:
+    kwargs: The cache update kwargs of the layer.
+
+  Raises:
+    ValueError: If the layer has static KV scales.
+  """
+  has_static_scales = (
+      kwargs.get("kv_scale_k") is not None
+      or kwargs.get("kv_scale_v") is not None
+  )
+  if has_static_scales:
+    raise ValueError(
+        "A statically quantized KV cache layer must be written by"
+        " `odml.cache_update` (`apply_gpu_composites=True` with a runtime"
+        " `param_tensor`); this update path would store unquantized K/V in the"
+        " integer cache."
+    )
+
+
 def _update_kv_impl(
     key_state: KeyCache,
     value_state: ValueCache,
@@ -138,6 +164,7 @@ def _update_kv_impl(
       )
       return k, v
 
+  _check_float_cache_write(kwargs)
   positions = cache_position[0]  # The position of the first input token.
   k_slice_indices = _get_slice_indices(positions.clone(), cache_dim, k_ts_idx)
   v_slice_indices = _get_slice_indices(positions.clone(), cache_dim, v_ts_idx)
@@ -163,9 +190,10 @@ def _update_kv_sliding_impl(
     valid_mask: jt.Bool[torch.Tensor, "T"],
     k_ts_idx: int,
     v_ts_idx: int,
-    **unused_kwargs,
+    **kwargs,
 ):
   """Updates the cache buffer using tfl.dynamic_update_slice."""
+  _check_float_cache_write(kwargs)
   new_k = update_kv_cache_with_sliding(
       key_state, k_slice, cache_position, valid_mask, k_ts_idx
   )

@@ -178,6 +178,35 @@ class PatchTest(parameterized.TestCase):
         skip,
     )
 
+  @parameterized.named_parameters(
+      ("decode", True, 1, 32, False),
+      ("prefill_chunk", True, 8, 40, True),
+      ("verify_step", True, 5, 32, False),
+      ("global_layer", False, 8, 40, False),
+  )
+  def test_is_sliding_prefill_with_ring_buffer(
+      self, is_sliding, seq_len, mask_width, expected
+  ):
+    # The ring-buffer cache update returns the cache layer with the states.
+    layer = types.SimpleNamespace(max_cache_len=32)
+    key_states = (torch.zeros(1), torch.zeros(1), layer, None, None)
+    mask = torch.ones((1, 1, seq_len, mask_width), dtype=torch.bool)
+
+    self.assertEqual(
+        patch.is_sliding_prefill(is_sliding, seq_len, key_states, mask),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      ("tensor_states", torch.zeros(1)),
+      # The split-cache attention passes the old cache and the new slice.
+      ("split_cache_states", (torch.zeros(1), torch.zeros(1))),
+  )
+  def test_is_sliding_prefill_without_ring_buffer_layer(self, key_states):
+    mask = torch.ones((1, 1, 8, 64), dtype=torch.bool)
+
+    self.assertTrue(patch.is_sliding_prefill(True, 8, key_states, mask))
+
   def test_fused_gemma4_attention_qkv(self):
     config = _get_dummy_gemma4_text_config()
     original_attn = modeling_gemma4.Gemma4TextAttention(config, layer_idx=0)

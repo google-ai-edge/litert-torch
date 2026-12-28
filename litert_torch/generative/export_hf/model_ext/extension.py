@@ -1784,6 +1784,43 @@ def update_export_config(
     The updated `ExportableModuleConfig` (unchanged if no extension applies).
   """
   ext = resolve_model_extension(model_config, export_config)
+  _check_kv_scales_flag_is_consumed(export_config, ext)
   if ext is not None:
     return ext.update_export_config(export_config, model_config)
   return export_config
+
+
+def _check_kv_scales_flag_is_consumed(
+    export_config: exportable_module_config.ExportableModuleConfig,
+    ext: ModelExtension | None,
+) -> None:
+  """Rejects static KV scale inputs for models whose extension ignores them.
+
+  `extra_kwargs` keys are accepted for every model once any registered
+  extension declares them, and `kv_cache_scales` / `kv_cache_channel_scales`
+  can also be passed directly on `ExportableModuleConfig`. Reject both when
+  `ext` does not declare static KV quantization support.
+
+  Args:
+    export_config: Current `ExportableModuleConfig` for the export run.
+    ext: The `ModelExtension` resolved for the model, if any.
+
+  Raises:
+    ValueError: If static KV scales are set and `ext` does not declare support.
+  """
+  extra_kwargs = getattr(export_config, 'extra_kwargs', None) or {}
+  has_flag = bool(extra_kwargs.get('kv_scales_json'))
+  has_direct = (
+      getattr(export_config, 'kv_cache_scales', None) is not None
+      or getattr(export_config, 'kv_cache_channel_scales', None) is not None
+  )
+  if not (has_flag or has_direct):
+    return
+  consumed = ext.extra_kwargs_keys if ext is not None else ()
+  if 'kv_scales_json' not in consumed:
+    which = '--kv_scales_json' if has_flag else 'kv_cache_scales'
+    raise ValueError(
+        f'{which} was given, but KV cache quantization is not'
+        ' implemented for this model type; refusing to export it with float'
+        ' KV caches.'
+    )

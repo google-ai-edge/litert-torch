@@ -155,6 +155,111 @@ class Gemma4ExtensionTest(googletest.TestCase):
         resolve(f"{prefix}.1.self_attn.qkv_proj.weight", composite)
     )
 
+  def test_resolve_equalized_qk_norm_weights(self):
+    config = _k_eq_v_text_config()
+    prefix = "model.layers"
+    q_norm_bf16 = torch.linspace(0.5, 1.5, 32).to(torch.bfloat16)
+    k_norm_bf16 = torch.linspace(0.75, 2.0, 32).to(torch.bfloat16)
+    local_q_norm = torch.ones(16)
+    tensors = {
+        f"{prefix}.0.self_attn.q_norm.weight": local_q_norm,
+        f"{prefix}.1.self_attn.q_norm.weight": q_norm_bf16,
+        f"{prefix}.1.self_attn.k_norm.weight": k_norm_bf16,
+    }
+    m_k = tuple(float(1.0 + 0.1 * (i % 16)) for i in range(32))
+    m_v = tuple(float(2.0 + 0.05 * i) for i in range(32))
+    export_cfg = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        use_v2=True,
+        apply_gpu_composites=True,
+        use_sdpa_composite=True,
+        kv_cache_scales={1: (1.0 / 127.0, 1.0 / 127.0)},
+        kv_cache_channel_scales={1: (m_k, m_v)},
+    )
+    ext = extension.Gemma4Extension()
+    m_k_t = torch.tensor(m_k, dtype=torch.float32)
+
+    q_res = ext.resolve_checkpoint_tensor(
+        f"{prefix}.1.self_attn.q_norm.weight",
+        tensors.get,
+        model_config=config,
+        export_config=export_cfg,
+    )
+    k_res = ext.resolve_checkpoint_tensor(
+        f"{prefix}.1.self_attn.k_norm.weight",
+        tensors.get,
+        model_config=config,
+        export_config=export_cfg,
+    )
+    assert q_res is not None
+    assert k_res is not None
+    self.assertEqual(q_res.dtype, torch.float32)
+    self.assertEqual(k_res.dtype, torch.float32)
+    torch.testing.assert_close(q_res, q_norm_bf16.float() * m_k_t)
+    torch.testing.assert_close(k_res, k_norm_bf16.float() / m_k_t)
+
+    # Non-equalized layers fall through to standard resolution.
+    self.assertIsNone(
+        ext.resolve_checkpoint_tensor(
+            f"{prefix}.0.self_attn.q_norm.weight",
+            tensors.get,
+            model_config=config,
+            export_config=export_cfg,
+        )
+    )
+
+    # Multimodal text decoder prefix (`language_model.layers`) rescales, while
+    # `vision_tower` and `audio_tower` encoder layers are never intercepted
+    # (whether head_dim differs or matches global_head_dim).
+    multimodal_tensors = {
+        "model.language_model.layers.1.self_attn.q_norm.weight": q_norm_bf16,
+        "model.vision_tower.encoder.layers.1.self_attn.q_norm.weight": (
+            torch.ones(72)
+        ),
+        "model.vision_tower.encoder.layers.1.self_attn.k_norm.weight": (
+            torch.ones(32)
+        ),
+        "model.audio_tower.layers.1.self_attn.q_norm.weight": torch.ones(32),
+    }
+    lm_q = ext.resolve_checkpoint_tensor(
+        "model.language_model.layers.1.self_attn.q_norm.weight",
+        multimodal_tensors.get,
+        model_config=config,
+        export_config=export_cfg,
+    )
+    assert lm_q is not None
+    torch.testing.assert_close(lm_q, q_norm_bf16.float() * m_k_t)
+    for non_text_name in (
+        "model.vision_tower.encoder.layers.1.self_attn.q_norm.weight",
+        "model.vision_tower.encoder.layers.1.self_attn.k_norm.weight",
+        "model.audio_tower.layers.1.self_attn.q_norm.weight",
+    ):
+      self.assertIsNone(
+          ext.resolve_checkpoint_tensor(
+              non_text_name,
+              multimodal_tensors.get,
+              model_config=config,
+              export_config=export_cfg,
+          )
+      )
+
+    # Meta stand-ins (used by `HFCheckpointWeightsLoader.resolve_source`).
+    meta_tensors = {
+        f"{prefix}.1.self_attn.q_norm.weight": torch.empty(
+            (32,), dtype=torch.bfloat16, device="meta"
+        )
+    }
+    meta_res = ext.resolve_checkpoint_tensor(
+        f"{prefix}.1.self_attn.q_norm.weight",
+        meta_tensors.get,
+        model_config=config,
+        export_config=export_cfg,
+    )
+    assert meta_res is not None
+    self.assertTrue(meta_res.is_meta)
+    self.assertEqual(meta_res.dtype, torch.float32)
+    self.assertEqual(tuple(meta_res.shape), (32,))
+
 
 if __name__ == "__main__":
   googletest.main()

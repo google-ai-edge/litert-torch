@@ -219,10 +219,16 @@ def ring_buffer_sdpa(
   v_head_size = v_dim2 if layer.v_ts_idx == 3 else v_dim3
   cache_size = v_dim3 if layer.v_ts_idx == 3 else v_dim2
 
+  # A multi-token write into a sliding-window ring is either a prefill chunk or
+  # an MTP verify step, and the local mask tells them apart. A prefill mask
+  # also covers the chunk itself ([..., S + T]): attend over the old ring plus
+  # the chunk, then write. A verify mask is as wide as the ring ([..., S]):
+  # write the rows first, then attend over the ring, exactly like decode.
+  is_split = (
+      layer.is_sliding and seq_len > 1 and mask.shape[-1] > cache_size
+  )
   param_for_bmm = (
-      modified_param_tensor_past
-      if (layer.is_sliding and seq_len > 1)
-      else modified_param_tensor
+      modified_param_tensor_past if is_split else modified_param_tensor
   )
   bmm_fn_k = lambda x, y: runtime_batched_matmul.runtime_bmm(
       x, y, param_for_bmm, is_global=is_global, is_src=False
@@ -232,7 +238,6 @@ def ring_buffer_sdpa(
   )
 
   gt = query.shape[2]
-  is_split = layer.is_sliding and (seq_len > 1)
   kv_scale_k = getattr(layer, "kv_scale_k", None)
   kv_scale_v = getattr(layer, "kv_scale_v", None)
   kv_k_bits = int(getattr(layer, "kv_k_bits", 8))
@@ -554,6 +559,7 @@ def scaled_dot_product_attention_transposed(
     # rewrite in `core/exportable_module.py`, compute the update length where
     # it is used (`ring_buffer_sdpa`), and remove `runtime_param_tensor`.
     runtime_param_tensor: Optional[torch.Tensor] = None,
+    v_output_scale: Optional[torch.Tensor] = None,
 ):
   """Scaled dot product attention with transposed key and value.
 
@@ -651,6 +657,11 @@ def scaled_dot_product_attention_transposed(
   assert mask is not None, "Mask should not be None!"
 
   if is_ring_buffer_sdpa:
+    if v_output_scale is not None:
+      raise ValueError(
+          "v_output_scale is only supported on non-sliding global attention"
+          " layers."
+      )
     encoded = ring_buffer_sdpa(
         query=query,
         key_past=key_past,
@@ -697,6 +708,18 @@ def scaled_dot_product_attention_transposed(
   kv_k_bits = int(getattr(layer, "kv_k_bits", 8)) if layer is not None else 8
   kv_v_bits = int(getattr(layer, "kv_v_bits", 8)) if layer is not None else 8
   has_kv_quant = kv_scale_k is not None and kv_scale_v is not None
+  if not has_kv_quant and not (
+      key_past.is_floating_point() and value_past.is_floating_point()
+  ):
+    # The scales live on the cache layer, which is only reachable through
+    # `past_key_value`. Without them the integer cache would be read as if it
+    # held the real values.
+    raise ValueError(
+        "An integer KV cache reached `odml.sdpa_transposed` without its"
+        " quantization scales. The attention layer must pass"
+        " `past_key_value` (and expose `layer_idx`) so the cache layer's"
+        " `kv_scale_k` / `kv_scale_v` can be found."
+    )
 
   attrs: dict[str, Any] = {
       "k_ts_idx": k_ts_idx,
@@ -811,6 +834,8 @@ def scaled_dot_product_attention_transposed(
     encoded = encoded.reshape(b, n, seq_len, h)
   if sdpa_builder is not None:
     encoded = sdpa_builder.mark_outputs(encoded)
+  if v_output_scale is not None:
+    encoded = encoded * v_output_scale.to(dtype=encoded.dtype)
   if is_decode_composite:
     encoded = encoded.reshape(b, 1, n * h)
   else:
