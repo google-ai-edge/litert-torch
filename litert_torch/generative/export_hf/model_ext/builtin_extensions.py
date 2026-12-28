@@ -43,6 +43,7 @@ from litert_torch.generative.export_hf.model_ext.lfm3 import extension as lfm3_e
 from litert_torch.generative.export_hf.model_ext.minicpm5_moe import extension as minicpm5_moe_ext
 from litert_torch.generative.export_hf.model_ext.minicpm_o import extension as minicpm_o_ext
 from litert_torch.generative.export_hf.model_ext.moonshine import extension as moonshine_ext
+from litert_torch.generative.export_hf.model_ext.nemochonk import extension as nemochonk_ext
 from litert_torch.generative.export_hf.model_ext.nemotron_h import extension as nemotron_h_ext
 from litert_torch.generative.export_hf.model_ext.olmo3 import extension as olmo3_ext
 from litert_torch.generative.export_hf.model_ext.parakeet import extension as parakeet_ext
@@ -71,6 +72,7 @@ MiniCpm5Extension = minicpm_o_ext.MiniCpm5Extension
 MiniCpm5MoeExtension = minicpm5_moe_ext.MiniCpm5MoeExtension
 MiniCpmOExtension = minicpm_o_ext.MiniCpmOExtension
 MoonshineExtension = moonshine_ext.MoonshineExtension
+NemoChonkExtension = nemochonk_ext.NemoChonkExtension
 NemotronHExtension = nemotron_h_ext.NemotronHExtension
 Olmo3Extension = olmo3_ext.Olmo3Extension
 ParakeetCtcExtension = parakeet_ext.ParakeetCtcExtension
