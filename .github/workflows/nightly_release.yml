@@ -10,6 +10,12 @@ on:
 
   workflow_dispatch: {}
 
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   run-unittests-python:
     if: |
@@ -17,6 +23,8 @@ jobs:
       (github.event_name == 'schedule' && github.repository == 'google-ai-edge/litert-torch')
 
     name: Unit Tests Python
+    permissions:
+      contents: read
     uses: ./.github/workflows/unittests_python.yml
     with:
       trigger-sha: ${{ github.sha }}
@@ -26,10 +34,14 @@ jobs:
   build-nightly:
     needs: run-unittests-python
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     name: Build litert-torch-nightly Wheel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Get and set nightly date
         id: date
@@ -39,7 +51,7 @@ jobs:
           echo "date=${DATE}" >> $GITHUB_OUTPUT
 
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
         with:
           python-version: "3.11"
 
@@ -60,7 +72,7 @@ jobs:
         run: python -m zipfile --list dist/*.whl
 
       - name: Upload Nightly Wheel Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: litert-torch-nightly-wheel
           path: dist/*.whl
@@ -77,7 +89,7 @@ jobs:
     container:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest
     steps:
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -86,7 +98,7 @@ jobs:
           python -m pip install --upgrade pip
 
       - name: Download Nightly Wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: litert-torch-nightly-wheel
           path: /tmp/dist
@@ -108,7 +120,7 @@ jobs:
     container:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest
     steps:
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
         with:
           python-version: "3.12"
 
@@ -117,7 +129,7 @@ jobs:
           python -m pip install --upgrade pip
 
       - name: Download Nightly Wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: litert-torch-nightly-wheel
           path: /tmp/dist
@@ -162,24 +174,123 @@ jobs:
   publish-nightly:
     needs: [test-before-publish, test-export-hf-v2-wheel]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     name: Publish litert-torch-nightly to PyPI
     steps:
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
         with:
           python-version: "3.11"
 
-      - name: Install twine
-        run: |
-          python -m pip install --upgrade pip twine
-
       - name: Download Nightly Wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: litert-torch-nightly-wheel
           path: ./dist
 
-      - name: Upload to PyPI
-        run: twine upload dist/* --non-interactive -p ${{ secrets.PYPI_UPLOAD_TOKEN }}
+      - name: Install twine in isolated venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "${RUNNER_TEMP}/twine-venv"
+          "${RUNNER_TEMP}/twine-venv/bin/python" -m pip install --upgrade pip twine
+
+      - name: Authenticate to Google Cloud (OSS Exit Gate WIF)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Stage package and trigger OSS Exit Gate release
+        shell: bash
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          MANIFEST_PATH="${RUNNER_TEMP}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          cleanup() {
+            rm -f "${MANIFEST_PATH}"
+            unset ACCESS_TOKEN TWINE_PASSWORD || true
+          }
+          trap cleanup EXIT
+
+          PACKAGE_LIST="$(python3 - "${MANIFEST_PATH}" <<'PYEOF'
+          import email.parser
+          import glob
+          import json
+          import re
+          import sys
+          import zipfile
+
+          manifest_path = sys.argv[1]
+          wheels = sorted(glob.glob("dist/*.whl"))
+          if not wheels:
+            raise SystemExit("No wheel files found in dist/")
+
+          packages = []
+          seen = set()
+          for whl in wheels:
+            with zipfile.ZipFile(whl) as zf:
+              meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+              if not meta_names:
+                raise SystemExit(f"No METADATA found in {whl}")
+              meta = email.parser.Parser().parsestr(zf.read(meta_names[0]).decode("utf-8"))
+            name = re.sub(r"[-_.]+", "-", meta["Name"].strip()).lower()
+            version = meta["Version"].strip()
+            key = (name, version)
+            if key not in seen:
+              seen.add(key)
+              packages.append({"name": name, "version": version})
+
+          manifest = {
+              "publish_all": False,
+              "publishing_groups": [{"packages": packages}],
+          }
+          with open(manifest_path, "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=2)
+            fh.write("\n")
+
+          for pkg in packages:
+            print(f"{pkg['name']}\t{pkg['version']}")
+          PYEOF
+          )"
+
+          while IFS=$'\t' read -r pkg ver; do
+            [[ -z "${pkg}" ]] && continue
+            if gcloud artifacts versions describe "${ver}" \
+              --project="oss-exit-gate-prod" \
+              --location="us" \
+              --repository="litert-torch--pypi" \
+              --package="${pkg}" >/dev/null 2>&1; then
+              echo "Deleting colliding staged version ${pkg}==${ver}"
+              gcloud artifacts versions delete "${ver}" \
+                --project="oss-exit-gate-prod" \
+                --location="us" \
+                --repository="litert-torch--pypi" \
+                --package="${pkg}" \
+                --quiet
+            fi
+          done <<< "${PACKAGE_LIST}"
+
+          ACCESS_TOKEN="$(gcloud auth print-access-token)"
+          echo "::add-mask::${ACCESS_TOKEN}"
+          TWINE_USERNAME="oauth2accesstoken" TWINE_PASSWORD="${ACCESS_TOKEN}" \
+            "${RUNNER_TEMP}/twine-venv/bin/twine" upload \
+              --repository-url "https://us-python.pkg.dev/oss-exit-gate-prod/litert-torch--pypi/" \
+              --non-interactive \
+              dist/*.whl
+          unset ACCESS_TOKEN
+
+          unset CLOUDSDK_CORE_PROJECT
+          gcloud storage cp --if-generation-match=0 \
+            "${MANIFEST_PATH}" \
+            "gs://oss-exit-gate-prod-projects-bucket/litert-torch/pypi/manifests/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
 
   run-pip-install-and-import-test:
     needs: publish-nightly
@@ -193,7 +304,7 @@ jobs:
     container:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest
     steps:
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
         with:
           python-version: ${{ matrix.python-version }}
 
