@@ -15,6 +15,7 @@
 """Tests for Qwen3.5 model patch."""
 
 import importlib.metadata
+import types
 from typing import Any
 
 orig_version = importlib.metadata.version
@@ -31,15 +32,20 @@ importlib.metadata.version = patched_version
 from absl.testing import absltest
 from absl.testing import parameterized
 import litert_torch
+from litert_torch.generative.export_hf.core import export_lib
 from litert_torch.generative.export_hf.core import exportable_module_config
+from litert_torch.generative.export_hf.core import weights_loader as weights_loader_lib
 from litert_torch.generative.export_hf.model_ext import patches as patches_lib
-from litert_torch.generative.export_hf.model_ext.qwen3_5 import extension as _
+from litert_torch.generative.export_hf.model_ext.qwen3_5 import extension as qwen3_5_extension
 from litert_torch.generative.export_hf.model_ext.qwen3_5 import modeling_qwen3_5_static
 from litert_torch.generative.export_hf.model_ext.qwen3_5 import patch
+from litert_torch.generative.layers import moe as moe_lib
 import torch
 from transformers.models.qwen3_5 import configuration_qwen3_5
 from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5 import modular_qwen3_5
+from transformers.models.qwen3_5_moe import configuration_qwen3_5_moe
+from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 
 
 class Qwen3_5PatchTest(parameterized.TestCase):
@@ -62,6 +68,33 @@ class Qwen3_5PatchTest(parameterized.TestCase):
         rope_parameters={
             "rope_theta": 10000.0,
             "partial_rotary_factor": partial_rotary_factor,
+        },
+        rms_norm_eps=1e-6,
+    )
+    cfg._attn_implementation = "eager"
+    return cfg
+
+  def _make_moe_config(self) -> Any:
+    cfg = configuration_qwen3_5_moe.Qwen3_5MoeTextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        layer_types=["linear_attention", "full_attention"],
+        rope_parameters={
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.25,
         },
         rms_norm_eps=1e-6,
     )
@@ -598,6 +631,478 @@ class Qwen3_5PatchTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "gdn_mode"):
       with patches_lib.patch_model(model, "qwen3_5", bad_int_config):
         pass
+
+  def test_fused_qwen3_5_mlp_handles_2d_moe_shared_expert_input(self):
+    torch.manual_seed(0)
+    cfg = self._make_config()
+    orig_mlp = modeling_qwen3_5.Qwen3_5MLP(cfg, intermediate_size=64).eval()
+    fused_mlp = patch.FusedQwen3_5MLP(
+        orig_mlp, use_swiglu_composite=True
+    ).eval()
+    x_2d = torch.randn(16, cfg.hidden_size)
+    with torch.no_grad():
+      expected = orig_mlp(x_2d)
+      actual = fused_mlp(x_2d)
+    self.assertEqual(actual.shape, expected.shape)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+    seen_ranks: list[int] = []
+    orig_apply = patch.swiglu_composite.apply_swiglu
+
+    def _record_swiglu(
+        gate_up: torch.Tensor,
+        gate_size: int | None = None,
+        activation: str = "silu",
+    ) -> torch.Tensor:
+      seen_ranks.append(gate_up.ndim)
+      return orig_apply(gate_up, gate_size=gate_size, activation=activation)
+
+    patch.swiglu_composite.apply_swiglu = _record_swiglu
+    try:
+      with torch.no_grad():
+        fused_mlp(x_2d)
+    finally:
+      patch.swiglu_composite.apply_swiglu = orig_apply
+    self.assertEqual(seen_ranks, [3])
+
+  def test_patch_qwen3_5_moe_modules_parity_and_restoration(self):
+    torch.manual_seed(0)
+    cfg = self._make_moe_config()
+
+    # 1. Qwen3_5MoeRMSNorm in replace_modules and _build_composite_rms_norm.
+    moe_norm = modeling_qwen3_5_moe.Qwen3_5MoeRMSNorm(cfg.hidden_size, eps=1e-6)
+    moe_norm.weight.data.uniform_(-0.2, 0.2)
+    x_3d = torch.randn(1, 4, cfg.hidden_size)
+    with torch.no_grad():
+      expected_norm = moe_norm(x_3d)
+
+    holder = torch.nn.Sequential(moe_norm).eval()
+    export_config = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        apply_gpu_composites=True,
+    )
+    replaced = patch.apply_qwen3_5_model_patches(holder, export_config)
+    try:
+      self.assertIsInstance(holder[0], patch.Qwen3_5RMSNorm)
+      with torch.no_grad():
+        torch.testing.assert_close(
+            holder(x_3d), expected_norm, rtol=1e-5, atol=1e-5
+        )
+    finally:
+      for module, name, original in reversed(replaced):
+        setattr(module, name, original)
+    self.assertIsInstance(holder[0], modeling_qwen3_5_moe.Qwen3_5MoeRMSNorm)
+
+    attn_cfg = self._make_config()
+    orig_attn = modeling_qwen3_5.Qwen3_5Attention(attn_cfg, layer_idx=1).eval()
+    fused_attn = patch.FusedQwen3_5Attention(orig_attn, fuse_qkv=True).eval()
+    composite_norm = fused_attn._build_composite_rms_norm(moe_norm, perm=None)
+    torch.testing.assert_close(
+        composite_norm.weight.detach(),
+        moe_norm.weight.detach().to(torch.float32) + 1.0,
+    )
+
+    # 2. Qwen3_5MoeMLP 2D input parity.
+    moe_mlp = modeling_qwen3_5_moe.Qwen3_5MoeMLP(
+        cfg, intermediate_size=cfg.shared_expert_intermediate_size
+    ).eval()
+    fused_mlp = patch.FusedQwen3_5MLP(moe_mlp, use_swiglu_composite=True).eval()
+    x_2d = torch.randn(8, cfg.hidden_size)
+    with torch.no_grad():
+      torch.testing.assert_close(
+          fused_mlp(x_2d), moe_mlp(x_2d), rtol=1e-5, atol=1e-5
+      )
+
+    # 3. Qwen3_5MoeSparseMoeBlock inside Qwen3_5StaticForCausalLM.
+    model = modeling_qwen3_5_static.Qwen3_5StaticForCausalLM(cfg).eval()
+    with torch.no_grad():
+      for module in model.modules():
+        if isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeExperts):
+          module.gate_up_proj.normal_(std=0.02)
+          module.down_proj.normal_(std=0.02)
+        elif isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeTopKRouter):
+          module.weight.normal_(std=0.02)
+
+    block = model.model.layers[0].mlp
+    self.assertIsInstance(block, modeling_qwen3_5_moe.Qwen3_5MoeSparseMoeBlock)
+    with torch.no_grad():
+      expected_block = block(x_3d)
+
+    with patches_lib.patch_model(model, "qwen3_5_moe", export_config):
+      self.assertIsInstance(block.shared_expert, patch.FusedQwen3_5MLP)
+      with torch.no_grad():
+        actual_block = block(x_3d)
+      torch.testing.assert_close(
+          actual_block, expected_block, rtol=1e-4, atol=1e-4
+      )
+    self.assertIsInstance(
+        block.shared_expert, modeling_qwen3_5_moe.Qwen3_5MoeMLP
+    )
+
+  def test_from_hf_model_strips_language_model_prefix_for_moe(self):
+    torch.manual_seed(0)
+    text_cfg = self._make_moe_config()
+    vlm_cfg = types.SimpleNamespace(
+        model_type="qwen3_5_moe",
+        text_config=text_cfg,
+        tie_word_embeddings=False,
+    )
+    ref = modeling_qwen3_5_static.Qwen3_5StaticForCausalLM(text_cfg).eval()
+    with torch.no_grad():
+      for module in ref.modules():
+        if isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeExperts):
+          module.gate_up_proj.normal_(std=0.02)
+          module.down_proj.normal_(std=0.02)
+        elif isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeTopKRouter):
+          module.weight.normal_(std=0.02)
+
+    prefixed_sd = {
+        (
+            "model.language_model." + k[len("model.") :]
+            if k.startswith("model.")
+            else k
+        ): v.clone()
+        for k, v in ref.state_dict().items()
+    }
+
+    class _DummyVlm(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.config = vlm_cfg
+        self.p = torch.nn.Parameter(torch.zeros(1))
+
+      def state_dict(self, *args, **kwargs):
+        del args, kwargs
+        return prefixed_sd
+
+    static_model = (
+        modeling_qwen3_5_static.Qwen3_5StaticForCausalLM.from_hf_model(
+            _DummyVlm()
+        )
+    )
+    self.assertIsInstance(
+        static_model.model.layers[0].mlp,
+        modeling_qwen3_5_moe.Qwen3_5MoeSparseMoeBlock,
+    )
+    torch.testing.assert_close(
+        static_model.model.embed_tokens.weight,
+        ref.model.embed_tokens.weight,
+    )
+    torch.testing.assert_close(
+        static_model.model.layers[0].mlp.gate.weight,
+        ref.model.layers[0].mlp.gate.weight,
+    )
+
+  @parameterized.named_parameters(
+      ("qwen3_5_moe", "qwen3_5_moe"),
+      ("qwen3_5_moe_text", "qwen3_5_moe_text"),
+  )
+  def test_extension_get_prefill_decode_exportables_for_moe(
+      self, model_type: str
+  ):
+    ext = qwen3_5_extension.Qwen3_5Extension()
+    model_cfg = types.SimpleNamespace(model_type=model_type)
+    export_cfg = types.SimpleNamespace(
+        split_cache=False, externalize_embedder=False
+    )
+    exportables = ext.get_prefill_decode_exportables(model_cfg, export_cfg)
+    self.assertIsNotNone(exportables)
+    self.assertLen(exportables, 2)
+
+  def test_patch_qwen3_5_moe_attention_parity_and_no_double_shift(self):
+    torch.manual_seed(0)
+    cfg = self._make_moe_config()
+    attn = modeling_qwen3_5_moe.Qwen3_5MoeAttention(cfg, layer_idx=1).eval()
+    with torch.no_grad():
+      attn.q_norm.weight.uniform_(-0.2, 0.2)
+      attn.k_norm.weight.uniform_(-0.2, 0.2)
+    orig_q_w = attn.q_norm.weight.detach().clone()
+    orig_k_w = attn.k_norm.weight.detach().clone()
+
+    seq_len = 4
+    hidden_states = torch.randn(1, seq_len, cfg.hidden_size)
+    pos_ids = torch.arange(seq_len).unsqueeze(0)
+    rotary = modeling_qwen3_5_static.Qwen3_5StaticRotaryEmbedding(cfg)
+    pos_emb = rotary(hidden_states, pos_ids)
+    with torch.no_grad():
+      expected_out, _ = attn(
+          hidden_states, position_embeddings=pos_emb, attention_mask=None
+      )
+
+    holder = torch.nn.Module()
+    holder.self_attn = attn
+    export_config = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        fuse_qkv=True,
+        use_rope_composite=False,
+        use_qkv_norm_rope_composite=False,
+    )
+    replaced = patch.apply_qwen3_5_model_patches(holder, export_config)
+    try:
+      self.assertIsInstance(holder.self_attn, patch.FusedQwen3_5Attention)
+      torch.testing.assert_close(
+          holder.self_attn.q_norm.weight.detach(),
+          orig_q_w.to(torch.float32) + 1.0,
+      )
+      torch.testing.assert_close(
+          holder.self_attn.k_norm.weight.detach(),
+          orig_k_w.to(torch.float32) + 1.0,
+      )
+      with torch.no_grad():
+        actual_out, _ = holder.self_attn(
+            hidden_states, position_embeddings=pos_emb, attention_mask=None
+        )
+      torch.testing.assert_close(actual_out, expected_out, rtol=1e-4, atol=1e-4)
+    finally:
+      for module, name, original in reversed(replaced):
+        setattr(module, name, original)
+    self.assertIsInstance(
+        holder.self_attn, modeling_qwen3_5_moe.Qwen3_5MoeAttention
+    )
+
+    composite_config = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        fuse_qkv=True,
+        use_rope_composite=True,
+        use_qkv_norm_rope_composite=True,
+    )
+    replaced_composite = patch.apply_qwen3_5_model_patches(
+        holder, composite_config
+    )
+    try:
+      self.assertIsInstance(holder.self_attn, patch.FusedQwen3_5Attention)
+      _, partial_factor = holder.self_attn._get_rope_params()
+      rotary_dim = int(holder.self_attn.head_dim * partial_factor)
+      expected_q_w = orig_q_w.to(torch.float32) + 1.0
+      expected_k_w = orig_k_w.to(torch.float32) + 1.0
+      if 0 < rotary_dim < holder.self_attn.head_dim:
+        perm = holder.self_attn._get_partial_rope_perm(
+            rotary_dim, orig_q_w.device
+        )
+        expected_q_w = expected_q_w[perm]
+        expected_k_w = expected_k_w[perm]
+      torch.testing.assert_close(
+          holder.self_attn.q_norm.weight.detach(), expected_q_w
+      )
+      torch.testing.assert_close(
+          holder.self_attn.k_norm.weight.detach(), expected_k_w
+      )
+    finally:
+      for module, name, original in reversed(replaced_composite):
+        setattr(module, name, original)
+    self.assertIsInstance(
+        holder.self_attn, modeling_qwen3_5_moe.Qwen3_5MoeAttention
+    )
+
+  def test_from_hf_model_real_qwen3_5_moe_forward_parity_and_meta(self):
+    torch.manual_seed(0)
+    cfg = self._make_moe_config()
+    hf_model = modeling_qwen3_5_moe.Qwen3_5MoeForCausalLM(cfg).eval()
+    with torch.no_grad():
+      for module in hf_model.modules():
+        if isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeExperts):
+          module.gate_up_proj.normal_(std=0.02)
+          module.down_proj.normal_(std=0.02)
+        elif isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeTopKRouter):
+          module.weight.normal_(std=0.02)
+
+    static_model = (
+        modeling_qwen3_5_static.Qwen3_5StaticForCausalLM.from_hf_model(
+            hf_model
+        ).eval()
+    )
+    input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    positions = torch.arange(4, dtype=torch.long)
+    causal_mask = torch.triu(
+        torch.full((1, 1, 4, 4), float("-inf"), dtype=torch.float32),
+        diagonal=1,
+    )
+    with torch.no_grad():
+      hf_logits = hf_model(input_ids=input_ids, use_cache=False).logits
+      static_logits, _ = static_model(
+          input_ids=input_ids,
+          positions=positions,
+          attention_mask=causal_mask,
+      )
+    torch.testing.assert_close(static_logits, hf_logits, rtol=1e-4, atol=1e-4)
+
+    with weights_loader_lib.init_params_on_meta():
+      meta_hf = modeling_qwen3_5_moe.Qwen3_5MoeForCausalLM(cfg).eval()
+    meta_static = (
+        modeling_qwen3_5_static.Qwen3_5StaticForCausalLM.from_hf_model(meta_hf)
+    )
+    self.assertTrue(meta_static.model.embed_tokens.weight.is_meta)
+    self.assertIs(
+        meta_static.model.layers[0].mlp.experts,
+        meta_hf.model.layers[0].mlp.experts,
+    )
+
+  def test_from_hf_model_preserves_bfloat16_dtype_and_forward_parity(self):
+    torch.manual_seed(0)
+    cfg = self._make_moe_config()
+    hf_model = (
+        modeling_qwen3_5_moe.Qwen3_5MoeForCausalLM(cfg)
+        .to(torch.bfloat16)
+        .eval()
+    )
+    with torch.no_grad():
+      for module in hf_model.modules():
+        if isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeExperts):
+          module.gate_up_proj.normal_(std=0.02)
+          module.down_proj.normal_(std=0.02)
+        elif isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeTopKRouter):
+          module.weight.normal_(std=0.02)
+
+    static_model = (
+        modeling_qwen3_5_static.Qwen3_5StaticForCausalLM.from_hf_model(
+            hf_model
+        ).eval()
+    )
+    for name, param in static_model.named_parameters():
+      self.assertFalse(param.is_meta, f"Unexpected meta parameter: {name}")
+      self.assertEqual(
+          param.dtype,
+          torch.bfloat16,
+          f"Parameter {name} changed dtype to {param.dtype}",
+      )
+    self.assertIs(
+        static_model.model.layers[0].mlp.experts,
+        hf_model.model.layers[0].mlp.experts,
+    )
+
+    input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    positions = torch.arange(4, dtype=torch.long)
+    causal_mask = torch.triu(
+        torch.full((1, 1, 4, 4), float("-inf"), dtype=torch.bfloat16),
+        diagonal=1,
+    )
+    with torch.no_grad():
+      hf_logits = hf_model(input_ids=input_ids, use_cache=False).logits
+      static_logits, _ = static_model(
+          input_ids=input_ids,
+          positions=positions,
+          attention_mask=causal_mask,
+      )
+    self.assertEqual(static_logits.dtype, torch.bfloat16)
+    torch.testing.assert_close(static_logits, hf_logits, rtol=1e-2, atol=1e-2)
+
+  def test_from_hf_model_bare_text_model_loads_weights_and_reuses_experts(self):
+    torch.manual_seed(0)
+    cfg = self._make_moe_config()
+    hf_text = modeling_qwen3_5_moe.Qwen3_5MoeTextModel(cfg).eval()
+    with torch.no_grad():
+      for module in hf_text.modules():
+        if isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeExperts):
+          module.gate_up_proj.normal_(std=0.02)
+          module.down_proj.normal_(std=0.02)
+        elif isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeTopKRouter):
+          module.weight.normal_(std=0.02)
+
+    static_model = (
+        modeling_qwen3_5_static.Qwen3_5StaticForCausalLM.from_hf_model(
+            hf_text
+        ).eval()
+    )
+    for name, param in static_model.model.named_parameters():
+      self.assertFalse(param.is_meta, f"Unexpected meta parameter: {name}")
+    for idx in range(cfg.num_hidden_layers):
+      self.assertIs(
+          static_model.model.layers[idx].mlp.experts,
+          hf_text.layers[idx].mlp.experts,
+      )
+
+    input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    positions = torch.arange(4, dtype=torch.long)
+    causal_mask = torch.triu(
+        torch.full((1, 1, 4, 4), float("-inf"), dtype=torch.float32),
+        diagonal=1,
+    )
+    with torch.no_grad():
+      hf_hidden = hf_text(
+          input_ids=input_ids, use_cache=False
+      ).last_hidden_state
+      static_hidden, _ = static_model.model(
+          input_ids=input_ids,
+          positions=positions,
+          attention_mask=causal_mask,
+      )
+    torch.testing.assert_close(static_hidden, hf_hidden, rtol=1e-4, atol=1e-4)
+
+  @parameterized.named_parameters(
+      ("pre_split_causal_lm", "split", False),
+      ("pre_flatten_causal_lm", "flatten", False),
+      ("pre_flatten_vlm_language_model", "flatten", True),
+  )
+  def test_from_hf_model_preserves_rewritten_experts(
+      self, rewrite_mode: str, wrap_vlm: bool
+  ):
+    torch.manual_seed(0)
+    cfg = self._make_moe_config()
+    hf_causal = modeling_qwen3_5_moe.Qwen3_5MoeForCausalLM(cfg).eval()
+    with torch.no_grad():
+      for module in hf_causal.modules():
+        if isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeExperts):
+          module.gate_up_proj.normal_(std=0.02)
+          module.down_proj.normal_(std=0.02)
+        elif isinstance(module, modeling_qwen3_5_moe.Qwen3_5MoeTopKRouter):
+          module.weight.normal_(std=0.02)
+
+    if rewrite_mode == "split":
+      export_lib.pre_split_model_experts(hf_causal)
+    else:
+      export_lib.pre_flatten_model_experts(hf_causal)
+      setattr(
+          hf_causal.model.layers[0].mlp.experts,
+          moe_lib._PER_EXPERT_SCALE_ATTR,
+          [torch.ones(cfg.num_experts)],
+      )
+
+    if wrap_vlm:
+      class _VlmContainer(torch.nn.Module):
+
+        def __init__(self, inner: torch.nn.Module):
+          super().__init__()
+          self.language_model = inner
+
+      class _VlmWrapper(torch.nn.Module):
+
+        def __init__(self, causal: Any):
+          super().__init__()
+          self.config = types.SimpleNamespace(
+              model_type="qwen3_5_moe",
+              text_config=causal.config,
+              tie_word_embeddings=False,
+          )
+          self.model = _VlmContainer(causal.model)
+          self.lm_head = causal.lm_head
+
+      src_model: Any = _VlmWrapper(hf_causal)
+    else:
+      src_model = hf_causal
+
+    static_model = (
+        modeling_qwen3_5_static.Qwen3_5StaticForCausalLM.from_hf_model(
+            src_model
+        )
+    )
+    for idx in range(cfg.num_hidden_layers):
+      dst_experts = static_model.model.layers[idx].mlp.experts
+      src_experts = hf_causal.model.layers[idx].mlp.experts
+      self.assertIs(dst_experts, src_experts)
+      if rewrite_mode == "split":
+        self.assertTrue(hasattr(dst_experts, "split_gate_up_proj"))
+        self.assertFalse(hasattr(dst_experts, "gate_up_proj"))
+      else:
+        self.assertTrue(hasattr(dst_experts, "flattened_gate_weight"))
+        self.assertFalse(hasattr(dst_experts, "gate_up_proj"))
+    if rewrite_mode == "flatten":
+      self.assertTrue(
+          hasattr(
+              static_model.model.layers[0].mlp.experts,
+              moe_lib._PER_EXPERT_SCALE_ATTR,
+          )
+      )
 
 
 if __name__ == "__main__":

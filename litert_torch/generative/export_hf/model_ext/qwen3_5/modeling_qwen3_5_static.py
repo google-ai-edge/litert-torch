@@ -39,6 +39,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Attention
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextRotaryEmbedding
 from transformers.models.qwen3_5.modular_qwen3_5 import Qwen3_5MLP
 from transformers.models.qwen3_5.modular_qwen3_5 import Qwen3_5RMSNorm
+from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 
 _QWEN3_5_ATTN_CACHE_KWARG = (
     "cache"
@@ -553,10 +554,13 @@ class Qwen3_5StaticDecoderLayer(nn.Module):
       )
     elif self.block_type == "full_attention":
       self.self_attn = Qwen3_5Attention(config, layer_idx)  # pyrefly: ignore[bad-argument-type]
-    self.mlp = Qwen3_5MLP(
-        config,  # pyrefly: ignore[bad-argument-type]
-        config.intermediate_size,
-    )
+    if getattr(config, "num_experts", None):
+      self.mlp = modeling_qwen3_5_moe.Qwen3_5MoeSparseMoeBlock(config)  # pyrefly: ignore[bad-argument-type]
+    else:
+      self.mlp = Qwen3_5MLP(
+          config,  # pyrefly: ignore[bad-argument-type]
+          config.intermediate_size,
+      )
     self.input_layernorm = Qwen3_5RMSNorm(
         config.hidden_size, eps=config.rms_norm_eps
     )
@@ -740,19 +744,55 @@ class Qwen3_5StaticForCausalLM(nn.Module):
   @classmethod
   def from_hf_model(cls, hf_model: Any) -> "Qwen3_5StaticForCausalLM":
     config = copy.deepcopy(_unwrap_config(hf_model.config))
-    has_meta = any(p.is_meta for p in hf_model.parameters())
-    if has_meta:
-      with torch.device("meta"):
-        static_model = cls(config)
-      static_model.model.rotary_emb = Qwen3_5StaticRotaryEmbedding(
-          config=config, device=torch.device("cpu")
-      )
-      static_model.load_state_dict(
-          hf_model.state_dict(), strict=False, assign=True
-      )
-    else:
+    rotary_emb_device = next(
+        (p.device for p in hf_model.parameters() if not p.is_meta),
+        torch.device("cpu"),
+    )
+    with torch.device("meta"):
       static_model = cls(config)
-      static_model.load_state_dict(hf_model.state_dict(), strict=False)
+    static_model.model.rotary_emb = Qwen3_5StaticRotaryEmbedding(
+        config=config, device=rotary_emb_device
+    )
+
+    src_inner = getattr(hf_model, "model", None)
+    src_text_model = getattr(src_inner, "language_model", None) or src_inner
+    src_layers = getattr(src_text_model, "layers", None)
+    is_bare_text_model = False
+    if src_layers is None:
+      src_layers = getattr(hf_model, "layers", None)
+      is_bare_text_model = src_layers is not None
+    reused_expert_prefixes: tuple[str, ...] = ()
+    if src_layers is not None and len(src_layers) == len(
+        static_model.model.layers
+    ):
+      prefixes: list[str] = []
+      for idx, (dst_layer, src_layer) in enumerate(
+          zip(static_model.model.layers, src_layers)
+      ):
+        src_experts = getattr(getattr(src_layer, "mlp", None), "experts", None)
+        dst_mlp = getattr(dst_layer, "mlp", None)
+        if (
+            dst_mlp is not None
+            and hasattr(dst_mlp, "experts")
+            and src_experts is not None
+        ):
+          setattr(dst_mlp, "experts", src_experts)
+          prefixes.append(f"model.layers.{idx}.mlp.experts.")
+      reused_expert_prefixes = tuple(prefixes)
+
+    hf_sd = {}
+    for k, v in hf_model.state_dict().items():
+      if k.startswith("model.language_model."):
+        norm_k = "model." + k[len("model.language_model.") :]
+      elif is_bare_text_model and not k.startswith(("model.", "lm_head.")):
+        norm_k = "model." + k
+      else:
+        norm_k = k
+      if reused_expert_prefixes and norm_k.startswith(reused_expert_prefixes):
+        continue
+      hf_sd[norm_k] = v
+
+    static_model.load_state_dict(hf_sd, strict=False, assign=True)
     if getattr(config, "tie_word_embeddings", False) or getattr(
         hf_model.config, "tie_word_embeddings", False
     ):

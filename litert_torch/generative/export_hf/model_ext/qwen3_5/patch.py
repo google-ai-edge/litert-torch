@@ -27,6 +27,7 @@ import torch
 import transformers
 from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5 import modular_qwen3_5
+from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 
 
 class Qwen3_5RMSNorm(torch.nn.Module):
@@ -62,7 +63,9 @@ class FusedQwen3_5MLP(torch.nn.Module):
   def __init__(
       self,
       original_mlp: (
-          modeling_qwen3_5.Qwen3_5MLP | modular_qwen3_5.Qwen3_5MLP
+          modeling_qwen3_5.Qwen3_5MLP
+          | modular_qwen3_5.Qwen3_5MLP
+          | modeling_qwen3_5_moe.Qwen3_5MoeMLP
       ),
       use_swiglu_composite: bool = False,
   ):
@@ -91,11 +94,19 @@ class FusedQwen3_5MLP(torch.nn.Module):
     )
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
+    # Qwen3.5-MoE `shared_expert` receives 2D `[B*T, H]` tokens; keep rank 3
+    # `[1, B*T, H]` through `gate_up_proj`, `odml.swiglu`, and `down_proj` so
+    # GPU delegates map sequence length to spatial `W` rather than batch `B`.
+    squeeze_batch = x.ndim == 2
+    if squeeze_batch:
+      x = x.unsqueeze(0)
     gate_up = self.gate_up_proj(x)
     if self.use_swiglu_composite:
-      return self.down_proj(swiglu_composite.apply_swiglu(gate_up))
-    gate, up = gate_up.chunk(2, dim=-1)
-    return self.down_proj(self.act_fn(gate) * up)
+      out = self.down_proj(swiglu_composite.apply_swiglu(gate_up))
+    else:
+      gate, up = gate_up.chunk(2, dim=-1)
+      out = self.down_proj(self.act_fn(gate) * up)
+    return out.squeeze(0) if squeeze_batch else out
 
 
 class FusedQwen3_5Attention(torch.nn.Module):
@@ -103,7 +114,10 @@ class FusedQwen3_5Attention(torch.nn.Module):
 
   def __init__(
       self,
-      original_attn: modeling_qwen3_5.Qwen3_5Attention,
+      original_attn: (
+          modeling_qwen3_5.Qwen3_5Attention
+          | modeling_qwen3_5_moe.Qwen3_5MoeAttention
+      ),
       fuse_qkv: bool = True,
       use_rope_composite: bool = False,
       use_qkv_norm_rope_composite: bool = False,
@@ -279,7 +293,11 @@ class FusedQwen3_5Attention(torch.nn.Module):
     weight = norm_module.weight.detach().to(torch.float32).clone()
     if isinstance(
         norm_module,
-        (modeling_qwen3_5.Qwen3_5RMSNorm, modular_qwen3_5.Qwen3_5RMSNorm),
+        (
+            modeling_qwen3_5.Qwen3_5RMSNorm,
+            modular_qwen3_5.Qwen3_5RMSNorm,
+            modeling_qwen3_5_moe.Qwen3_5MoeRMSNorm,
+        ),
     ):
       weight = weight + 1.0
     if perm is not None and not weight.is_meta:
@@ -514,7 +532,11 @@ def apply_qwen3_5_model_patches(
     for child_name, child in module.named_children():
       if isinstance(
           child,
-          (modeling_qwen3_5.Qwen3_5RMSNorm, modular_qwen3_5.Qwen3_5RMSNorm),
+          (
+              modeling_qwen3_5.Qwen3_5RMSNorm,
+              modular_qwen3_5.Qwen3_5RMSNorm,
+              modeling_qwen3_5_moe.Qwen3_5MoeRMSNorm,
+          ),
       ):
         dim = child.weight.shape[0]
         fused_norm = Qwen3_5RMSNorm(dim, eps=child.eps)
@@ -525,12 +547,23 @@ def apply_qwen3_5_model_patches(
         setattr(module, child_name, fused_norm)
         replaced_modules.append((module, child_name, child))
       elif (fuse_gate_up or use_swiglu) and isinstance(
-          child, (modeling_qwen3_5.Qwen3_5MLP, modular_qwen3_5.Qwen3_5MLP)
+          child,
+          (
+              modeling_qwen3_5.Qwen3_5MLP,
+              modular_qwen3_5.Qwen3_5MLP,
+              modeling_qwen3_5_moe.Qwen3_5MoeMLP,
+          ),
       ):
         fused = FusedQwen3_5MLP(child, use_swiglu_composite=use_swiglu)
         setattr(module, child_name, fused)
         replaced_modules.append((module, child_name, child))
-      elif isinstance(child, modeling_qwen3_5.Qwen3_5Attention):
+      elif isinstance(
+          child,
+          (
+              modeling_qwen3_5.Qwen3_5Attention,
+              modeling_qwen3_5_moe.Qwen3_5MoeAttention,
+          ),
+      ):
         replace_modules(child)
         if fuse_qkv or use_rope or use_qkv_norm_rope:
           fused = FusedQwen3_5Attention(

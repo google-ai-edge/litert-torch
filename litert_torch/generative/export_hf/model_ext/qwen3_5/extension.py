@@ -180,7 +180,12 @@ def _resolve_qkv_proj_composite(
 
 @extension_lib.register_model_extension(override=False)
 class Qwen3_5Extension(extension_lib.ModelExtension):  # pylint: disable=invalid-name
-  """Built-in extension for Qwen3.5 hybrid linear-attention LLMs."""
+  """Built-in extension for Qwen3.5 hybrid linear-attention LLMs.
+
+  For `qwen3_5_moe` and `qwen3_5_moe_text`, stock `Qwen3_5MoeExperts` remains
+  unpatched; exporting MoE models requires `moe_exports_implementation` in V1
+  or a caller/quantization layer that swaps `experts` under `use_v2=True`.
+  """
 
   model_types = ('qwen3_5', 'qwen3_5_text', 'qwen3_5_moe', 'qwen3_5_moe_text')
   extra_kwargs_keys = (
@@ -225,12 +230,7 @@ class Qwen3_5Extension(extension_lib.ModelExtension):  # pylint: disable=invalid
 
   def get_prefill_decode_exportables(self, model_config, export_config):
     """See base class."""
-    model_types = {
-        getattr(model_config, 'model_type', None),
-        getattr(getattr(model_config, 'text_config', None), 'model_type', None),
-    }
-    if model_types & {'qwen3_5_moe', 'qwen3_5_moe_text'}:
-      return None
+    del model_config
     print('Using Qwen3.5 exportables.')
     if export_config.split_cache:
       return (
