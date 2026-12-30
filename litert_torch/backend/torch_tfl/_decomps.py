@@ -394,6 +394,11 @@ def _aten_select_int_decomp(x, dim, index):
   end = list(x.shape)
   strides = [1] * rank
 
+  # A negative index counts from the end. Resolve it first, because `index + 1`
+  # is 0 for index -1 and would give an empty slice.
+  if index < 0:
+    index += x.shape[dim]
+
   # Select the index on the given dim
   begin[dim] = index
   end[dim] = index + 1
