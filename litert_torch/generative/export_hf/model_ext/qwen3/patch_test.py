@@ -334,6 +334,9 @@ class PatchTest(parameterized.TestCase):
     with patches_lib.patch_model(model, "qwen3_moe", export_config):
       self.assertIsInstance(model.model.layers[0].mlp, patch.FusedQwen3MLP)
       self.assertTrue(model.model.layers[0].mlp.use_swiglu_composite)
+      moe_gate = model.model.layers[1].mlp.gate
+      self.assertIsInstance(moe_gate, patch.LiteRTSoftmaxTopKRouter)
+      self.assertFalse(moe_gate.use_int32_indices)
       for layer in model.model.layers:
         self.assertIsInstance(layer.self_attn, patch.FusedQwen3Attention)
         self.assertTrue(layer.self_attn.fuse_qkv)
@@ -347,10 +350,52 @@ class PatchTest(parameterized.TestCase):
     self.assertIsInstance(
         model.model.layers[0].mlp, modeling_qwen3_moe.Qwen3MoeMLP
     )
+    self.assertIsInstance(
+        model.model.layers[1].mlp.gate, modeling_qwen3_moe.Qwen3MoeTopKRouter
+    )
     for layer in model.model.layers:
       self.assertIsInstance(
           layer.self_attn, modeling_qwen3_moe.Qwen3MoeAttention
       )
+
+  @parameterized.named_parameters(
+      ("normalized", True),
+      ("unnormalized", False),
+  )
+  def test_topk_router_int32_toggle_and_export(self, norm_topk_prob: bool):
+    torch.manual_seed(42)
+    config = _get_dummy_qwen3_moe_config()
+    config.norm_topk_prob = norm_topk_prob
+    orig_router = modeling_qwen3_moe.Qwen3MoeTopKRouter(config).eval()
+    with torch.no_grad():
+      orig_router.weight.normal_(std=0.05)
+    router = patch.LiteRTSoftmaxTopKRouter(orig_router).eval()
+    self.assertFalse(router.use_int32_indices)
+
+    hidden_states = torch.randn(2, 4, config.hidden_size)
+    with torch.no_grad():
+      hf_logits, hf_weights, hf_indices = orig_router(hidden_states)
+      ref_logits, ref_weights, ref_indices = router(hidden_states)
+      router.use_int32_indices = True
+      logits, weights, indices = router(hidden_states)
+
+    self.assertEqual(ref_indices.dtype, torch.int64)
+    self.assertEqual(indices.dtype, torch.int32)
+    self.assertTrue(torch.equal(hf_indices, ref_indices))
+    self.assertTrue(torch.equal(ref_indices, indices.long()))
+    torch.testing.assert_close(ref_logits, hf_logits)
+    torch.testing.assert_close(ref_weights, hf_weights)
+    torch.testing.assert_close(logits, ref_logits)
+    torch.testing.assert_close(weights, ref_weights)
+
+    exported = torch.export.export(router, (hidden_states,))
+    targets = [
+        str(node.target)
+        for node in exported.graph.nodes
+        if node.op == "call_function"
+    ]
+    self.assertTrue(any("tfl.topk_v2" in t for t in targets), targets)
+    self.assertFalse(any("aten.topk" in t for t in targets), targets)
 
 
 if __name__ == "__main__":

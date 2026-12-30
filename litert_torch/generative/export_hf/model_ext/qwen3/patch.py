@@ -15,7 +15,13 @@
 
 """Patches for Qwen3 model."""
 
+from __future__ import annotations
+
 import contextlib
+from typing import Any
+
+# Registers torch.ops.tfl.* custom ops.
+from litert_torch.backend.torch_tfl import _ops as _
 from litert_torch.generative.export_hf.core import fused_linear
 from litert_torch.generative.export_hf.core.speech import asr_model
 from litert_torch.generative.export_hf.experimental.composites import qkv_norm_rope as qkv_norm_rope_composite
@@ -329,6 +335,45 @@ class FusedQwen3Attention(torch.nn.Module):
     return attn_output, attn_weights
 
 
+class LiteRTSoftmaxTopKRouter(torch.nn.Module):
+  """Softmax Top-K MoE router with optional int32 `tfl.topk_v2` indices."""
+
+  def __init__(self, original_router: Any):
+    super().__init__()
+    self.top_k = original_router.top_k
+    self.num_experts = original_router.num_experts
+    self.norm_topk_prob = bool(getattr(original_router, "norm_topk_prob", True))
+    self.hidden_dim = original_router.hidden_dim
+    self.weight = original_router.weight
+    # Enabled only when sibling experts consume int32 indices (e.g., via a
+    # custom MoE op). Stock HuggingFace experts call `F.one_hot`, which
+    # requires int64 and raises on int32.
+    self.use_int32_indices = False
+
+  def forward(
+      self, hidden_states: torch.Tensor
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    hidden_states = hidden_states.reshape(-1, self.hidden_dim)
+    router_logits = torch.nn.functional.linear(hidden_states, self.weight)
+    router_probs = torch.nn.functional.softmax(
+        router_logits, dtype=torch.float, dim=-1
+    )
+    if self.use_int32_indices:
+      router_top_value, router_indices = torch.ops.tfl.topk_v2(
+          router_probs, self.top_k
+      )
+    else:
+      router_top_value, router_indices = torch.topk(
+          router_probs, self.top_k, dim=-1
+      )
+    if self.norm_topk_prob:
+      router_top_value = router_top_value / router_top_value.sum(
+          dim=-1, keepdim=True
+      )
+    router_top_value = router_top_value.to(router_logits.dtype)
+    return router_logits, router_top_value, router_indices
+
+
 @patches_lib.register_patch(["qwen3", "qwen3_text", "qwen3_asr", "qwen3_moe"])
 @contextlib.contextmanager
 def qwen3_litert_patch():
@@ -395,6 +440,10 @@ def patch_qwen3_model(model, export_config):
           )
           setattr(module, child_name, fused)
           replaced_modules.append((module, child_name, child))
+      elif isinstance(child, modeling_qwen3_moe.Qwen3MoeTopKRouter):
+        patched_router = LiteRTSoftmaxTopKRouter(child)
+        setattr(module, child_name, patched_router)
+        replaced_modules.append((module, child_name, child))
       else:
         replace_modules(child)
 

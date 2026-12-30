@@ -14,14 +14,20 @@
 # ==============================================================================
 """Patches for Qwen3.5 model."""
 
+from __future__ import annotations
+
 import contextlib
 from typing import Any
+
+# Registers torch.ops.tfl.* custom ops.
+from litert_torch.backend.torch_tfl import _ops as _
 from litert_torch.generative.export_hf.core import export_utils
 from litert_torch.generative.export_hf.core import fused_linear
 from litert_torch.generative.export_hf.experimental.composites import qkv_norm_rope as qkv_norm_rope_composite
 from litert_torch.generative.export_hf.experimental.composites import rope as rope_composite
 from litert_torch.generative.export_hf.experimental.composites import swiglu as swiglu_composite
 from litert_torch.generative.export_hf.model_ext import patches as patches_lib
+from litert_torch.generative.export_hf.model_ext.qwen3 import patch as qwen3_patch
 from litert_torch.generative.layers import normalization
 import torch
 import transformers
@@ -574,6 +580,10 @@ def apply_qwen3_5_model_patches(
           )
           setattr(module, child_name, fused)
           replaced_modules.append((module, child_name, child))
+      elif isinstance(child, modeling_qwen3_5_moe.Qwen3_5MoeTopKRouter):
+        patched_router = qwen3_patch.LiteRTSoftmaxTopKRouter(child)
+        setattr(module, child_name, patched_router)
+        replaced_modules.append((module, child_name, child))
       else:
         replace_modules(child)
 
