@@ -69,6 +69,57 @@ def create_conv_dimension_numbers(lhs, transposed: bool = False):
   return dimension_numbers
 
 
+def _build_grouped_transpose_conv(
+    lctx,
+    output_type: ir.RankedTensorType,
+    lhs: ir.Value,
+    rhs: ir.Value,
+    stride: list[int],
+    padding: list[int],
+    dilation: list[int],
+    output_padding: list[int],
+    groups: int,
+):
+  # The converter sends grouped transposed convolutions that look like an
+  # upsample to RESIZE_BILINEAR, which drops the weights.
+  lhs_shape = list(lhs.type.shape)
+  rhs_shape = list(rhs.type.shape)
+  rank = len(lhs_shape)
+  c_in_per_group = lhs_shape[1] // groups
+  group_output_shape = list(output_type.shape)
+  group_output_shape[1] //= groups
+  group_output_type = ir.RankedTensorType.get(
+      group_output_shape, output_type.element_type
+  )
+  results = []
+  for g in range(groups):
+    lo = g * c_in_per_group
+    hi = lo + c_in_per_group
+    lhs_g = stablehlo.slice(
+        lhs,
+        [0, lo] + [0] * (rank - 2),
+        [lhs_shape[0], hi] + lhs_shape[2:],
+        [1] * rank,
+    )
+    rhs_g = stablehlo.slice(
+        rhs, [lo] + [0] * (rank - 1), [hi] + rhs_shape[1:], [1] * rank
+    )
+    results.append(
+        build_transpose_conv(
+            lctx,
+            group_output_type,
+            lhs_g,
+            rhs_g,
+            stride,
+            padding,
+            dilation,
+            output_padding,
+            1,
+        )
+    )
+  return stablehlo.concatenate(results, 1)
+
+
 def build_transpose_conv(
     lctx,
     output_type: ir.RankedTensorType,
@@ -80,72 +131,55 @@ def build_transpose_conv(
     output_padding: list[int],
     groups: int,
 ):
+  if groups > 1:
+    return _build_grouped_transpose_conv(
+        lctx,
+        output_type,
+        lhs,
+        rhs,
+        stride,
+        padding,
+        dilation,
+        output_padding,
+        groups,
+    )
   del lctx
   lhs_type: ir.RankedTensorType = lhs.type
   num_spatial_dims = len(lhs_type.shape) - 2
   rhs = stablehlo.reverse(rhs, list(range(2, 2 + num_spatial_dims)))
 
-  if groups > 1:
-    # PyTorch and StableHLO have different weight layout conventions for
-    # grouped transposed convolutions:
-    #
-    # 1. PyTorch format: [C_in, C_out / G, *spatial]
-    #    Dimension 0 has size C_in (input channels across all groups), and
-    #    dimension 1 has size C_out / G (output channels per group).
-    #    In memory, elements are packed as [G, C_in // G, C_out / G, *spatial].
-    #
-    # 2. StableHLO format: [C_in / G, C_out, *spatial]
-    #    StableHLO's verifier requires kernel_input_feature_dimension (dim 0)
-    #    to be the input features *per group* (C_in / G), and
-    #    kernel_output_feature_dimension (dim 1) to be the total output features
-    #    across all groups (C_out = G * C_out_per_group).
-    #
-    # To adapt PyTorch weights to StableHLO:
-    #   Step 1: Reshape 4D -> 5D: [G, C_in // G, C_out / G, *spatial]
-    #   Step 2: Transpose axes 0 and 1 -> [C_in // G, G, C_out / G, *spatial]
-    #   Step 3: Reshape 5D -> 4D: [C_in // G, C_out, *spatial]
-    c_in = rhs.type.shape[0]
-    c_out_per_group = rhs.type.shape[1]
-    c_in_per_group = c_in // groups
-    c_out = c_out_per_group * groups
-    spatial_shape = list(rhs.type.shape[2:])
-
-    reshaped_5d_type = ir.RankedTensorType.get(
-        [groups, c_in_per_group, c_out_per_group] + spatial_shape,
-        rhs.type.element_type,
-    )
-    rhs_5d = stablehlo.ReshapeOp(reshaped_5d_type, rhs).result
-
-    perm = [1, 0, 2] + list(range(3, 3 + len(spatial_shape)))
-    transposed_5d_type = ir.RankedTensorType.get(
-        [c_in_per_group, groups, c_out_per_group] + spatial_shape,
-        rhs.type.element_type,
-    )
-    rhs_transposed_5d = stablehlo.transpose(
-        rhs_5d, ir.DenseI64ArrayAttr.get(perm)
-    )
-
-    final_rhs_type = ir.RankedTensorType.get(
-        [c_in_per_group, c_out] + spatial_shape,
-        rhs.type.element_type,
-    )
-    rhs = stablehlo.ReshapeOp(final_rhs_type, rhs_transposed_5d).result
-
-
   kernel_size = rhs.type.shape
-  # We need additional padding on the input to get the right output size.
-  adjusted_padding = [
-      dilation[dim] * (kernel_size[dim + 2] - 1) - padding[dim]
+  effective_kernel = [
+      dilation[dim] * (kernel_size[dim + 2] - 1) + 1
       for dim in range(num_spatial_dims)
   ]
-
-  unpadded_shape = list(output_type.shape)
-  if output_padding:
+  full_size = [
+      (lhs_type.shape[dim + 2] - 1) * stride[dim] + effective_kernel[dim]
+      for dim in range(num_spatial_dims)
+  ]
+  has_output_padding = bool(output_padding) and any(output_padding)
+  # The converter only legalizes SAME (in * stride) and VALID (full) output
+  # sizes. Other sizes either fail to legalize or, when one spatial dim is
+  # upsampled, are rewritten to RESIZE_BILINEAR, which ignores the weights.
+  is_tfl_native = not has_output_padding and all(
+      padding[dim] == 0
+      or full_size[dim] - 2 * padding[dim]
+      == lhs_type.shape[dim + 2] * stride[dim]
+      for dim in range(num_spatial_dims)
+  )
+  if is_tfl_native:
+    conv_padding = [
+        effective_kernel[dim] - 1 - padding[dim]
+        for dim in range(num_spatial_dims)
+    ]
+    conv_shape = list(output_type.shape)
+  else:
+    conv_padding = [effective_kernel[dim] - 1 for dim in range(num_spatial_dims)]
+    conv_shape = list(output_type.shape)
     for dim in range(num_spatial_dims):
-      if len(output_padding) > dim and output_padding[dim] > 0:
-        unpadded_shape[dim + 2] -= output_padding[dim]
-  unpadded_output_type = ir.RankedTensorType.get(
-      unpadded_shape, output_type.element_type
+      conv_shape[dim + 2] = full_size[dim]
+  conv_output_type = ir.RankedTensorType.get(
+      conv_shape, output_type.element_type
   )
 
   if num_spatial_dims == 1:
@@ -165,13 +199,8 @@ def build_transpose_conv(
     rhs_2d = stablehlo.ReshapeOp(rhs_2d_type, rhs).result
 
     conv_2d_out_type = ir.RankedTensorType.get(
-        [
-            unpadded_output_type.shape[0],
-            unpadded_output_type.shape[1],
-            1,
-            unpadded_output_type.shape[2],
-        ],
-        unpadded_output_type.element_type,
+        [conv_shape[0], conv_shape[1], 1, conv_shape[2]],
+        output_type.element_type,
     )
 
     conv_2d_res = stablehlo.convolution(
@@ -179,42 +208,47 @@ def build_transpose_conv(
         lhs=lhs_2d,
         rhs=rhs_2d,
         dimension_numbers=create_conv_dimension_numbers(lhs_2d, True),
-        feature_group_count=groups,
+        feature_group_count=1,
         batch_group_count=1,
-        padding=make_padding([0, adjusted_padding[0]]),
+        padding=make_padding([0, conv_padding[0]]),
         lhs_dilation=[1, stride[0]],
         rhs_dilation=[1, dilation[0]],
     )
-    res = stablehlo.ReshapeOp(unpadded_output_type, conv_2d_res).result
+    res = stablehlo.ReshapeOp(conv_output_type, conv_2d_res).result
   else:
     res = stablehlo.convolution(
-        result=unpadded_output_type,
+        result=conv_output_type,
         lhs=lhs,
         rhs=rhs,
         dimension_numbers=create_conv_dimension_numbers(lhs, True),
-        feature_group_count=groups,
+        feature_group_count=1,
         batch_group_count=1,
-        padding=make_padding(adjusted_padding),
+        padding=make_padding(conv_padding),
         lhs_dilation=stride,
         rhs_dilation=dilation,
     )
 
-  if output_padding and any(output_padding):
-    rank = len(output_type.shape)
-    pad_value = utils.splat(0, output_type.element_type, [])
-    edge_low = [0] * rank
-    edge_high = [0] * rank
-    for dim in range(num_spatial_dims):
-      if len(output_padding) > dim:
-        edge_high[dim + 2] = output_padding[dim]
+  if is_tfl_native:
+    return res
+
+  rank = len(output_type.shape)
+  start = [0] * rank
+  limit = list(conv_shape)
+  edge_high = [0] * rank
+  for dim in range(num_spatial_dims):
+    end = padding[dim] + output_type.shape[dim + 2]
+    start[dim + 2] = padding[dim]
+    limit[dim + 2] = min(end, conv_shape[dim + 2])
+    edge_high[dim + 2] = end - limit[dim + 2]
+  res = stablehlo.slice(res, start, limit, [1] * rank)
+  if any(edge_high):
     res = stablehlo.pad(
         res,
-        pad_value,
-        edge_padding_low=edge_low,
+        utils.splat(0, output_type.element_type, []),
+        edge_padding_low=[0] * rank,
         edge_padding_high=edge_high,
         interior_padding=[0] * rank,
     )
-
   return res
 
 
