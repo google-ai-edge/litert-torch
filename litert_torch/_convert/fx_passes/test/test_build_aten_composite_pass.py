@@ -334,15 +334,36 @@ class TestBuildAtenCompositePass(googletest.TestCase):
   def test_nn_functional_interpolate_nearest_size(self):
     stablehlo = _export_to_stablehlo_with_composite(
         lambda x: torch.nn.functional.interpolate(
-            x, size=[15, 20], mode='nearest'
+            x, size=[20, 30], mode='nearest'
         ),
         (torch.rand(1, 3, 10, 10),),
     )
     self.assertEqual(stablehlo.count('stablehlo.custom_call @mark_tensor'), 2)
     backend_configs = _extract_backend_configs(stablehlo)
     self.assertEqual(
-        backend_configs.count('{"size": [15, 20], "is_nchw_op": true}'), 1
+        backend_configs.count('{"size": [20, 30], "is_nchw_op": true}'), 1
     )
+
+  def test_nn_functional_interpolate_nearest_non_integer_size(self):
+    # TFLite's half pixel nearest resize picks other source pixels than
+    # PyTorch's nearest mode here, so no composite is built.
+    stablehlo = _export_to_stablehlo_with_composite(
+        lambda x: torch.nn.functional.interpolate(
+            x, size=[15, 20], mode='nearest'
+        ),
+        (torch.rand(1, 3, 10, 10),),
+    )
+    self.assertEqual(stablehlo.count('stablehlo.custom_call @mark_tensor'), 0)
+
+  def test_nn_functional_interpolate_bilinear_non_integer_scale(self):
+    # PyTorch uses 1 / scale_factor, not in_size / out_size, here.
+    stablehlo = _export_to_stablehlo_with_composite(
+        lambda x: torch.nn.functional.interpolate(
+            x, scale_factor=1.5, mode='bilinear'
+        ),
+        (torch.rand(1, 3, 9, 9),),
+    )
+    self.assertEqual(stablehlo.count('stablehlo.custom_call @mark_tensor'), 0)
 
   def test_reflection_pad2d(self):
     stablehlo = _export_to_stablehlo_with_composite(
