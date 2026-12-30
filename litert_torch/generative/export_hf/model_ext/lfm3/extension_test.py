@@ -597,6 +597,112 @@ class Lfm3ExtensionTest(
     self.assertLen(updated.stop_tokens, 1)
     self.assertEqual(list(updated.stop_tokens[0].token_ids.ids), [124900])
 
+  def test_unwrap_tool_response_template_and_non_thinking_audio(self):
+    ext = self.get_extension()
+    cfg = TinyLfm3Config(eos_token_id=[124900, 125014])
+    # Audio-style template strips `<think>` in history without `enable_thinking`
+    # and passes `role="tool"` through `parse_content`.
+    raw_jinja = (
+        '{%- macro parse_content(content) -%}\n'
+        '    {%- if content is string -%}\n'
+        '        {{- content -}}\n'
+        '    {%- elif content is mapping and content["type"] == "text" -%}\n'
+        '        {{- content["text"] -}}\n'
+        '    {%- elif content is iterable -%}\n'
+        '        {%- set _ns = namespace(result="") -%}\n'
+        '        {%- for item in content -%}\n'
+        '            {%- if item is string -%}\n'
+        '                {%- set _ns.result = _ns.result + item -%}\n'
+        '            {%- elif item is mapping and item["type"] == "text"'
+        ' -%}\n'
+        '                {%- set _ns.result = _ns.result + item["text"] -%}\n'
+        '            {%- else -%}\n'
+        '                {%- set _ns.result = _ns.result + (item | tojson)'
+        ' -%}\n'
+        '            {%- endif -%}\n'
+        '        {%- endfor -%}\n'
+        '        {{- _ns.result -}}\n'
+        '    {%- endif -%}\n'
+        '{%- endmacro -%}\n'
+        '{%- for message in messages -%}\n'
+        '{{- parse_content(message["content"]) -}}\n'
+        '{%- endfor -%}\n'
+        '{# <think> history strip only #}\n'
+        '<tool_call><function=foo></function></tool_call>\n'
+    )
+    meta = llm_metadata_pb2.LlmMetadata()
+    meta.jinja_prompt_template = raw_jinja
+    source = types.SimpleNamespace(model_config=cfg, text_model_config=cfg)
+    updated = ext.build_llm_metadata(
+        source, self.get_sample_export_config(), None, meta
+    )
+    self.assertFalse(updated.supports_thinking)
+    self.assertTrue(updated.supports_function_calling)
+    self.assertIn(
+        'item["type"] == "tool_response"', updated.jinja_prompt_template
+    )
+    # Idempotency: running a second time must not duplicate branches.
+    self.assertEqual(
+        lfm3_extension.unwrap_tool_response_template(
+            updated.jinja_prompt_template
+        ),
+        updated.jinja_prompt_template,
+    )
+    # Verify actual Jinja rendering unwraps LiteRT-LM tool_response objects.
+    import jinja2  # pylint: disable=g-import-not-at-top
+
+    rendered = jinja2.Environment().from_string(
+        updated.jinja_prompt_template
+    ).render(
+        messages=[
+            {
+                'role': 'tool',
+                'content': [
+                    {
+                        'type': 'tool_response',
+                        'response': {'city': 'Seattle', 'temp_c': 11},
+                    }
+                ],
+            }
+        ]
+    )
+    self.assertNotIn('"type": "tool_response"', rendered)
+    self.assertIn('"city": "Seattle"', rendered)
+    self.assertIn('"temp_c": 11', rendered)
+
+  def test_unwrap_tool_response_audio_render_tool_response(self):
+    audio_jinja = (
+        '{%- macro parse_content(content) -%}\n'
+        '    {%- if content is string -%}\n'
+        '        {{- content -}}\n'
+        '    {%- elif content is mapping -%}\n'
+        '        {{- content | tojson -}}\n'
+        '    {%- endif -%}\n'
+        '{%- endmacro -%}\n'
+        '{%- macro render_tool_response(content) -%}\n'
+        '    {%- for item in content -%}\n'
+        '        {%- if item is string -%}\n'
+        '            {{- item -}}\n'
+        '        {%- else -%}\n'
+        '            {{- item | tojson -}}\n'
+        '        {%- endif -%}\n'
+        '    {%- endfor -%}\n'
+        '{%- endmacro -%}\n'
+        '{{- render_tool_response(messages[0]["content"]) -}}\n'
+    )
+    patched = lfm3_extension.unwrap_tool_response_template(audio_jinja)
+    import jinja2  # pylint: disable=g-import-not-at-top
+
+    rendered = jinja2.Environment().from_string(patched).render(
+        messages=[
+            {
+                'role': 'tool',
+                'content': [{'type': 'tool_response', 'response': 'sunny 22C'}],
+            }
+        ]
+    )
+    self.assertEqual(rendered, 'sunny 22C')
+
   @parameterized.named_parameters(
       dict(
           testcase_name='cpu_gpu',
