@@ -26,6 +26,7 @@ from litert_torch.generative.layers import normalization
 import torch
 import transformers
 from transformers.models.qwen3 import modeling_qwen3
+from transformers.models.qwen3_moe import modeling_qwen3_moe
 
 
 class Qwen3RMSNorm(torch.nn.Module):
@@ -60,7 +61,7 @@ class FusedQwen3MLP(torch.nn.Module):
 
   def __init__(
       self,
-      original_mlp: modeling_qwen3.Qwen3MLP,
+      original_mlp: modeling_qwen3.Qwen3MLP | modeling_qwen3_moe.Qwen3MoeMLP,
       use_swiglu_composite: bool = False,
   ):
     super().__init__()
@@ -93,7 +94,9 @@ class FusedQwen3Attention(torch.nn.Module):
 
   def __init__(
       self,
-      original_attn: modeling_qwen3.Qwen3Attention,
+      original_attn: (
+          modeling_qwen3.Qwen3Attention | modeling_qwen3_moe.Qwen3MoeAttention
+      ),
       fuse_qkv: bool = True,
       use_rope_composite: bool = False,
       use_qkv_norm_rope_composite: bool = False,
@@ -326,13 +329,15 @@ class FusedQwen3Attention(torch.nn.Module):
     return attn_output, attn_weights
 
 
-@patches_lib.register_patch(["qwen3", "qwen3_text", "qwen3_asr"])
+@patches_lib.register_patch(["qwen3", "qwen3_text", "qwen3_asr", "qwen3_moe"])
 @contextlib.contextmanager
 def qwen3_litert_patch():
   """Qwen3 patch."""
   print("Qwen3 patch applied.")
   original_norm = modeling_qwen3.Qwen3RMSNorm
+  original_moe_norm = modeling_qwen3_moe.Qwen3MoeRMSNorm
   modeling_qwen3.Qwen3RMSNorm = Qwen3RMSNorm  # pyrefly: ignore[bad-assignment]
+  modeling_qwen3_moe.Qwen3MoeRMSNorm = Qwen3RMSNorm  # pyrefly: ignore[bad-assignment]
 
   attn_funs = transformers.modeling_utils.ALL_ATTENTION_FUNCTIONS
   original_sdpa = attn_funs.get("sdpa")
@@ -342,10 +347,13 @@ def qwen3_litert_patch():
     yield
   finally:
     modeling_qwen3.Qwen3RMSNorm = original_norm
+    modeling_qwen3_moe.Qwen3MoeRMSNorm = original_moe_norm
     attn_funs["sdpa"] = original_sdpa
 
 
-@patches_lib.register_model_patch(["qwen3", "qwen3_text", "qwen3_asr"])
+@patches_lib.register_model_patch(
+    ["qwen3", "qwen3_text", "qwen3_asr", "qwen3_moe"]
+)
 @contextlib.contextmanager
 def patch_qwen3_model(model, export_config):
   """Dynamic model patch for Qwen3 export."""
@@ -369,12 +377,15 @@ def patch_qwen3_model(model, export_config):
   def replace_modules(module):
     for child_name, child in module.named_children():
       if (fuse_gate_up or use_swiglu) and isinstance(
-          child, modeling_qwen3.Qwen3MLP
+          child, (modeling_qwen3.Qwen3MLP, modeling_qwen3_moe.Qwen3MoeMLP)
       ):
         fused = FusedQwen3MLP(child, use_swiglu_composite=use_swiglu)
         setattr(module, child_name, fused)
         replaced_modules.append((module, child_name, child))
-      elif isinstance(child, modeling_qwen3.Qwen3Attention):
+      elif isinstance(
+          child,
+          (modeling_qwen3.Qwen3Attention, modeling_qwen3_moe.Qwen3MoeAttention),
+      ):
         if fuse_qkv or use_rope or use_qkv_norm_rope:
           fused = FusedQwen3Attention(
               child,

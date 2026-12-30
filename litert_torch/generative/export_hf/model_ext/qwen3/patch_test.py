@@ -18,10 +18,15 @@ import litert_torch.generative.export_hf  # pylint: disable=unused-import
 from absl.testing import parameterized
 import litert_torch
 from litert_torch.generative.export_hf.core import exportable_module_config
+from litert_torch.generative.export_hf.model_ext import extension as extension_lib
+from litert_torch.generative.export_hf.model_ext import patches as patches_lib
+from litert_torch.generative.export_hf.model_ext.qwen3 import extension as qwen3_extension
 from litert_torch.generative.export_hf.model_ext.qwen3 import patch
 from litert_torch.generative.layers import rotary_position_embedding as rotary_pos_emb
 import torch
 from transformers.models.qwen3 import modeling_qwen3
+from transformers.models.qwen3_moe import configuration_qwen3_moe
+from transformers.models.qwen3_moe import modeling_qwen3_moe
 
 from absl.testing import absltest as googletest
 
@@ -34,6 +39,28 @@ def _get_dummy_qwen3_config():
       hidden_size=64,
       intermediate_size=128,
       sliding_window=None,
+      attention_dropout=0.0,
+      hidden_act="silu",
+      num_hidden_layers=2,
+      rope_parameters={"rope_type": "default", "rope_theta": 1000000.0},
+  )
+  config._attn_implementation = "eager"
+  return config
+
+
+def _get_dummy_qwen3_moe_config():
+  config = configuration_qwen3_moe.Qwen3MoeConfig(
+      vocab_size=256,
+      num_attention_heads=4,
+      num_key_value_heads=2,
+      hidden_size=64,
+      intermediate_size=128,
+      moe_intermediate_size=32,
+      num_experts=4,
+      num_experts_per_tok=2,
+      norm_topk_prob=True,
+      decoder_sparse_step=1,
+      mlp_only_layers=[0],
       attention_dropout=0.0,
       hidden_act="silu",
       num_hidden_layers=2,
@@ -236,6 +263,94 @@ class PatchTest(parameterized.TestCase):
     self.assertEqual(legacy_cache.calls, 1)
     torch.testing.assert_close(out_cache, out_legacy)
     self.assertFalse(torch.allclose(out_cache, out_uncached))
+
+  def test_qwen3_moe_extension_and_rms_norm_patch(self):
+    ext = extension_lib.get_model_extension("qwen3_moe")
+    self.assertIsInstance(ext, qwen3_extension.Qwen3Extension)
+    self.assertTrue(ext.is_causal_text_model)
+    model_type_proto = ext.get_llm_model_type_proto(
+        _get_dummy_qwen3_moe_config()
+    )
+    self.assertEqual(model_type_proto.WhichOneof("model_type"), "qwen3")
+
+    moe_defaults = ext.get_export_defaults(
+        {"model_type": "qwen3_moe", "hidden_size": 2048}, target="cpu_gpu"
+    )
+    self.assertEqual(
+        moe_defaults.export_kwargs["quantization_recipe"],
+        "dynamic_wi4b32_afp32",
+    )
+    moe_npu_defaults = ext.get_export_defaults(
+        {"model_type": "qwen3_moe", "hidden_size": 2048}, target="npu"
+    )
+    self.assertEqual(
+        moe_npu_defaults.export_kwargs["quantization_recipe"],
+        "dynamic_wi8_afp32",
+    )
+    dense_1p7b_defaults = ext.get_export_defaults(
+        {"model_type": "qwen3", "hidden_size": 2048}, target="cpu_gpu"
+    )
+    self.assertEqual(
+        dense_1p7b_defaults.export_kwargs["quantization_recipe"],
+        "dynamic_wi8_afp32",
+    )
+
+    torch.manual_seed(0)
+    orig_cls = modeling_qwen3_moe.Qwen3MoeRMSNorm
+    orig_norm = orig_cls(64, eps=1e-6)
+    orig_norm.weight.data.uniform_(0.5, 1.5)
+    x = torch.randn(2, 4, 64)
+
+    with patch.qwen3_litert_patch():
+      self.assertIs(modeling_qwen3_moe.Qwen3MoeRMSNorm, patch.Qwen3RMSNorm)
+      patched_norm = modeling_qwen3_moe.Qwen3MoeRMSNorm(64, eps=1e-6)
+      patched_norm.weight.data.copy_(orig_norm.weight)
+      with torch.no_grad():
+        torch.testing.assert_close(
+            patched_norm(x), orig_norm(x), rtol=1e-5, atol=1e-5
+        )
+    self.assertIs(modeling_qwen3_moe.Qwen3MoeRMSNorm, orig_cls)
+
+  def test_patch_qwen3_moe_model_parity_and_restoration(self):
+    torch.manual_seed(0)
+    config = _get_dummy_qwen3_moe_config()
+    model = modeling_qwen3_moe.Qwen3MoeForCausalLM(config).eval()
+    with torch.no_grad():
+      for module in model.modules():
+        if isinstance(module, modeling_qwen3_moe.Qwen3MoeExperts):
+          module.gate_up_proj.normal_(std=0.02)
+          module.down_proj.normal_(std=0.02)
+        elif isinstance(module, modeling_qwen3_moe.Qwen3MoeTopKRouter):
+          module.weight.normal_(std=0.02)
+
+    input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    with torch.no_grad():
+      expected_logits = model(input_ids=input_ids).logits
+
+    export_config = exportable_module_config.ExportableModuleConfig(
+        model="dummy",
+        apply_gpu_composites=True,
+    )
+    with patches_lib.patch_model(model, "qwen3_moe", export_config):
+      self.assertIsInstance(model.model.layers[0].mlp, patch.FusedQwen3MLP)
+      self.assertTrue(model.model.layers[0].mlp.use_swiglu_composite)
+      for layer in model.model.layers:
+        self.assertIsInstance(layer.self_attn, patch.FusedQwen3Attention)
+        self.assertTrue(layer.self_attn.fuse_qkv)
+        self.assertTrue(layer.self_attn.use_qkv_norm_rope_composite)
+      with torch.no_grad():
+        actual_logits = model(input_ids=input_ids).logits
+      torch.testing.assert_close(
+          actual_logits, expected_logits, rtol=1e-4, atol=1e-4
+      )
+
+    self.assertIsInstance(
+        model.model.layers[0].mlp, modeling_qwen3_moe.Qwen3MoeMLP
+    )
+    for layer in model.model.layers:
+      self.assertIsInstance(
+          layer.self_attn, modeling_qwen3_moe.Qwen3MoeAttention
+      )
 
 
 if __name__ == "__main__":

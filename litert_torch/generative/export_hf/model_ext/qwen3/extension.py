@@ -15,10 +15,13 @@
 """Built-in `ModelExtension`s for Qwen3 LLM and Qwen3 ASR.
 
 Registers:
-- `Qwen3Extension` (`qwen3`, `qwen3_text`): Applies Qwen3 RMSNorm and QKV/MLP
-  composite patches (`qwen3/patch.py`) while using generic core prefill/decode
-  exportables for text generation, and exposes `Qwen3Tts` when `qwen3` is used
-  as a TTS checkpoint backbone.
+- `Qwen3Extension` (`qwen3`, `qwen3_text`, `qwen3_moe`): Applies Qwen3 RMSNorm
+  and QKV/MLP composite patches (`qwen3/patch.py`) while using generic core
+  prefill/decode exportables for text generation, and exposes `Qwen3Tts` when
+  `qwen3` is used as a TTS checkpoint backbone. For `qwen3_moe`, this enables
+  RMSNorm, dense MLP, and attention patching for callers that replace MoE
+  experts (stock `Qwen3MoeExperts` and Hub per-expert
+  `resolve_checkpoint_tensor` hooks are not added here).
 - `Qwen3AsrExtension` (`qwen3_asr`): Provides the `Qwen3Asr` speech wrapper
   (`qwen3/qwen3_asr.py`) for `automatic_speech_recognition` export.
 """
@@ -28,6 +31,8 @@ from litert_torch.generative.export_hf.model_ext import extension as extension_l
 from litert_torch.generative.export_hf.model_ext.qwen3 import patch as _
 from litert_torch.generative.export_hf.model_ext.qwen3 import qwen3_asr as qwen3_asr_lib
 from litert_torch.generative.export_hf.model_ext.qwen3_tts import qwen3_tts as qwen3_tts_lib
+
+from litert_lm_builder.runtime.proto import llm_model_type_pb2
 
 
 @extension_lib.register_model_extension(override=False)
@@ -55,9 +60,22 @@ class Qwen2Extension(extension_lib.ModelExtension):
 
 @extension_lib.register_model_extension(override=False)
 class Qwen3Extension(extension_lib.ModelExtension):
-  """Built-in extension for Qwen3 decoder-only LLMs (`qwen3`, `qwen3_text`)."""
+  """Built-in extension for Qwen3 LLMs (`qwen3`, `qwen3_text`, `qwen3_moe`).
 
-  model_types = ('qwen3', 'qwen3_text')
+  For `qwen3_moe`, this extension enables RMSNorm, dense MLP, and attention
+  patching for callers that replace MoE experts (for example, via
+  `moe_exports_implementation` or a quantization layer); stock
+  `Qwen3MoeExperts` and Hub per-expert `resolve_checkpoint_tensor` hooks remain
+  unpatched here.
+  """
+
+  model_types = ('qwen3', 'qwen3_text', 'qwen3_moe')
+  is_causal_text_model = True
+
+  def get_llm_model_type_proto(self, model_config, export_config=None):
+    """See base class."""
+    del model_config, export_config
+    return llm_model_type_pb2.LlmModelType(qwen3=llm_model_type_pb2.Qwen3())
 
   def get_export_defaults(self, config_dict, task=None, target='cpu_gpu'):
     """See base class."""
@@ -65,17 +83,22 @@ class Qwen3Extension(extension_lib.ModelExtension):
       return extension_lib.ExportDefaults(
           task=extension_lib.ExportTask.TEXT_TO_SPEECH,
       )
-    # LiteRT-LM export guide: int4 block-32 keeps quality for Qwen3-0.6B and
-    # 4B+ on GPU and CPU; Qwen3-1.7B (hidden_size 2048) and NPU split-cache
-    # exports keep int8 weights.
-    hidden_size = extension_lib.text_config_dict(config_dict).get('hidden_size')
+    # LiteRT-LM export guide: int4 block-32 keeps quality for Qwen3-0.6B, 4B+,
+    # and Qwen3-MoE on GPU and CPU; dense Qwen3-1.7B (hidden_size 2048) and NPU
+    # split-cache exports keep int8 weights.
+    text_cfg = extension_lib.text_config_dict(config_dict)
+    hidden_size = text_cfg.get('hidden_size')
+    is_moe = (
+        config_dict.get('model_type') == 'qwen3_moe'
+        or text_cfg.get('model_type') == 'qwen3_moe'
+    )
     is_npu = str(target or '').startswith('npu')
     return extension_lib.ExportDefaults(
         task=task or extension_lib.ExportTask.TEXT_GENERATION,
         export_kwargs={
             'quantization_recipe': (
                 'dynamic_wi8_afp32'
-                if hidden_size == 2048 or is_npu
+                if (hidden_size == 2048 and not is_moe) or is_npu
                 else 'dynamic_wi4b32_afp32'
             ),
             'use_jinja_template': True,
