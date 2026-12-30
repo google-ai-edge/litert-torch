@@ -727,6 +727,28 @@ class TestCoreAtenOps(parameterized.TestCase):
         dict(),
     )
 
+  def test_conv_transpose_output_padding_with_padding(self):
+    # With padding > 0 the rows and columns added by output_padding get
+    # contributions from the input, so they are not zeros.
+    configs = [
+        # (in_shape, weight_shape, stride, pad, output_pad, groups)
+        ((1, 4, 7, 6), (4, 8, 4, 4), [2, 2], [1, 1], [1, 1], 1),
+        ((1, 4, 7, 6), (4, 8, 3, 3), [2, 2], [1, 1], [1, 1], 1),
+        ((1, 4, 7, 6), (4, 8, 3, 3), [3, 3], [1, 1], [2, 0], 1),
+        ((1, 4, 7, 6), (4, 4, 4, 4), [2, 2], [2, 1], [1, 1], 2),
+        ((1, 4, 16), (4, 8, 3), [2], [1], [1], 1),
+    ]
+    for in_shape, weight_shape, stride, pad, output_pad, groups in configs:
+      x = torch.randn(in_shape)
+      weight = torch.randn(weight_shape)
+      bias = torch.randn(weight_shape[1] * groups)
+      dilation = [1] * len(stride)
+      self._run_export_convert_and_compare(
+          torch.ops.aten.convolution.default,
+          (x, weight, bias, stride, pad, dilation, True, output_pad, groups),
+          dict(),
+      )
+
   def test_conv_transpose1d_grouped(self):
     configs = [
         # (in_c, out_c, k, stride, pad, dilation, output_pad, groups, bias, in_shape)

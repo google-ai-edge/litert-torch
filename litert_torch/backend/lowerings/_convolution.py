@@ -139,13 +139,25 @@ def build_transpose_conv(
       for dim in range(num_spatial_dims)
   ]
 
-  unpadded_shape = list(output_type.shape)
-  if output_padding:
+  # TFLite only supports the SAME and VALID output sizes of a transposed
+  # convolution, and output_padding gives neither. Compute the VALID (full)
+  # result and crop it to the PyTorch output. Zero padding a smaller result
+  # would be wrong: the extra rows and columns still get contributions from
+  # the input unless padding is 0.
+  has_output_padding = bool(output_padding) and any(output_padding)
+  conv_padding = adjusted_padding
+  conv_shape = list(output_type.shape)
+  if has_output_padding:
+    conv_padding = [
+        dilation[dim] * (kernel_size[dim + 2] - 1)
+        for dim in range(num_spatial_dims)
+    ]
     for dim in range(num_spatial_dims):
-      if len(output_padding) > dim and output_padding[dim] > 0:
-        unpadded_shape[dim + 2] -= output_padding[dim]
-  unpadded_output_type = ir.RankedTensorType.get(
-      unpadded_shape, output_type.element_type
+      conv_shape[dim + 2] = (
+          (lhs_type.shape[dim + 2] - 1) * stride[dim] + conv_padding[dim] + 1
+      )
+  conv_output_type = ir.RankedTensorType.get(
+      conv_shape, output_type.element_type
   )
 
   if num_spatial_dims == 1:
@@ -166,12 +178,12 @@ def build_transpose_conv(
 
     conv_2d_out_type = ir.RankedTensorType.get(
         [
-            unpadded_output_type.shape[0],
-            unpadded_output_type.shape[1],
+            conv_output_type.shape[0],
+            conv_output_type.shape[1],
             1,
-            unpadded_output_type.shape[2],
+            conv_output_type.shape[2],
         ],
-        unpadded_output_type.element_type,
+        conv_output_type.element_type,
     )
 
     conv_2d_res = stablehlo.convolution(
@@ -181,39 +193,44 @@ def build_transpose_conv(
         dimension_numbers=create_conv_dimension_numbers(lhs_2d, True),
         feature_group_count=groups,
         batch_group_count=1,
-        padding=make_padding([0, adjusted_padding[0]]),
+        padding=make_padding([0, conv_padding[0]]),
         lhs_dilation=[1, stride[0]],
         rhs_dilation=[1, dilation[0]],
     )
-    res = stablehlo.ReshapeOp(unpadded_output_type, conv_2d_res).result
+    res = stablehlo.ReshapeOp(conv_output_type, conv_2d_res).result
   else:
     res = stablehlo.convolution(
-        result=unpadded_output_type,
+        result=conv_output_type,
         lhs=lhs,
         rhs=rhs,
         dimension_numbers=create_conv_dimension_numbers(lhs, True),
         feature_group_count=groups,
         batch_group_count=1,
-        padding=make_padding(adjusted_padding),
+        padding=make_padding(conv_padding),
         lhs_dilation=stride,
         rhs_dilation=dilation,
     )
 
-  if output_padding and any(output_padding):
+  if has_output_padding:
     rank = len(output_type.shape)
-    pad_value = utils.splat(0, output_type.element_type, [])
-    edge_low = [0] * rank
+    start = [0] * rank
+    limit = list(conv_shape)
     edge_high = [0] * rank
     for dim in range(num_spatial_dims):
-      if len(output_padding) > dim:
-        edge_high[dim + 2] = output_padding[dim]
-    res = stablehlo.pad(
-        res,
-        pad_value,
-        edge_padding_low=edge_low,
-        edge_padding_high=edge_high,
-        interior_padding=[0] * rank,
-    )
+      end = padding[dim] + output_type.shape[dim + 2]
+      start[dim + 2] = padding[dim]
+      limit[dim + 2] = min(end, conv_shape[dim + 2])
+      # Past the full result there are no contributions, only zeros.
+      edge_high[dim + 2] = end - limit[dim + 2]
+    res = stablehlo.slice(res, start, limit, [1] * rank)
+    if any(edge_high):
+      res = stablehlo.pad(
+          res,
+          utils.splat(0, output_type.element_type, []),
+          edge_padding_low=[0] * rank,
+          edge_padding_high=edge_high,
+          interior_padding=[0] * rank,
+      )
 
   return res
 
