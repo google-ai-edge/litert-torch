@@ -442,6 +442,45 @@ class AttentionKvBlockSizeTest(parameterized.TestCase):
           task=exportable_module_config.ExportTask.TEXT_TO_SPEECH,
       )
 
+  def test_attention_query_block_size_valid(self):
+    config = _config(split_cache=True, attention_query_block_size=26)
+    self.assertEqual(config.attention_query_block_size, 26)
+
+  @parameterized.named_parameters(
+      (
+          "requires_split_cache",
+          dict(split_cache=False, attention_query_block_size=26),
+          "requires split_cache",
+      ),
+      (
+          "requires_static_shape",
+          dict(
+              split_cache=True,
+              enable_dynamic_shape=True,
+              attention_query_block_size=26,
+          ),
+          "requires static shapes",
+      ),
+      (
+          "zero_rejected",
+          dict(split_cache=True, attention_query_block_size=0),
+          "positive int",
+      ),
+      (
+          "negative_rejected",
+          dict(split_cache=True, attention_query_block_size=-4),
+          "positive int",
+      ),
+      (
+          "bool_rejected",
+          dict(split_cache=True, attention_query_block_size=True),
+          "positive int",
+      ),
+  )
+  def test_attention_query_block_size_invalid(self, kwargs, message):
+    with self.assertRaisesRegex(ValueError, message):
+      _config(**kwargs)
+
 
 if __name__ == "__main__":
   googletest.main()

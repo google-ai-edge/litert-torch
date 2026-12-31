@@ -88,6 +88,10 @@ class ExportableModuleBase(torch.nn.Module, abc.ABC):
       kwargs["attention_kv_block_cache_length"] = (
           self.export_config.cache_length
       )
+    if self.export_config.attention_query_block_size is not None:
+      kwargs["attention_query_block_size"] = (
+          self.export_config.attention_query_block_size
+      )
     return kwargs
 
   def _is_text_only_causal_export(self) -> bool:
