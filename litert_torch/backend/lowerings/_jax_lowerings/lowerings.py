@@ -387,6 +387,85 @@ def max_pool(
     return y, indices
 
 
+def _max_pool2d_indices(
+    x, y, kernel_size, stride, padding, dilation, ceil_mode
+):
+  """Computes the flat H * W input index of each max_pool2d output.
+
+  TFLite's reduce_window kernel doesn't support multiple inputs/outputs, so
+  instead of a reduce_window over (value, index) pairs, this compares each
+  kernel tap (a strided slice of the padded input) with the pooled output y
+  and selects the index of the matching tap, like PyTorch: the first tap equal
+  to the max, or the last NaN tap.
+
+  Args:
+    x: The input, with shape [..., H, W].
+    y: The max_pool2d output for x, with shape [..., OH, OW].
+    kernel_size: The kernel size, a list of 2 ints.
+    stride: The stride, a list of 2 ints.
+    padding: The padding, a list of 2 ints.
+    dilation: The dilation, a list of 2 ints.
+    ceil_mode: Whether ceil mode is used.
+
+  Returns:
+    The int64 indices, with the shape of y.
+  """
+  h, w = x.shape[-2:]
+  oh, ow = y.shape[-2:]
+  input_shape_for_ceil = [1] * (4 - x.ndim) + list(x.shape)
+  padding_pairs = _ceil_mode_padding(
+      padding, input_shape_for_ceil, kernel_size, stride, dilation, ceil_mode
+  )
+  if jnp.issubdtype(x.dtype, jnp.integer):
+    x = x.astype(jnp.int32)
+    y = y.astype(jnp.int32)
+    pad_value = jnp.iinfo(jnp.int32).min
+  else:
+    x = x.astype(jnp.float32)
+    y = y.astype(jnp.float32)
+    pad_value = -jnp.inf
+  batch_padding = [(0, 0)] * (x.ndim - 2)
+  x = jnp.pad(x, batch_padding + padding_pairs, constant_values=pad_value)
+  # Flat input index of each padded position, -1 in the padding.
+  flat_index = np.pad(
+      np.arange(h * w, dtype=np.int64).reshape(h, w),
+      padding_pairs,
+      constant_values=-1,
+  )
+
+  taps = []
+  for i in range(kernel_size[0]):
+    for j in range(kernel_size[1]):
+      start = (i * dilation[0], j * dilation[1])
+      limit = (
+          start[0] + (oh - 1) * stride[0] + 1,
+          start[1] + (ow - 1) * stride[1] + 1,
+      )
+      value = jax.lax.slice(
+          x,
+          (0,) * (x.ndim - 2) + start,
+          x.shape[:-2] + limit,
+          (1,) * (x.ndim - 2) + tuple(stride),
+      )
+      index = flat_index[
+          start[0] : limit[0] : stride[0], start[1] : limit[1] : stride[1]
+      ]
+      taps.append((value, index))
+
+  # Every window holds at least one input position. Start from the first one,
+  # which PyTorch also returns when no tap is larger than -inf.
+  first_valid = np.full((oh, ow), -1, dtype=np.int64)
+  for _, index in reversed(taps):
+    first_valid = np.where(index >= 0, index, first_valid)
+  indices = jnp.broadcast_to(jnp.asarray(first_valid), y.shape)
+  for value, index in reversed(taps):
+    indices = jnp.where((value == y) & (index >= 0), index, indices)
+  if jnp.issubdtype(x.dtype, jnp.floating):
+    for value, index in taps:
+      indices = jnp.where(jnp.isnan(value) & (index >= 0), index, indices)
+  return indices
+
+
 @lower_by_jax(torch.ops.aten.max_pool2d_with_indices)
 def _aten_max_pool2d_with_indices(
     self, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False
@@ -401,9 +480,24 @@ def _aten_max_pool2d_with_indices(
       ceil_mode=ceil_mode,
       with_index=False,
   )
-  # TFLite's reduce_window kernel doesn't support multiple inputs/outputs,
-  # so we emit reduce_window with a single output and return dummy indices.
-  return y, jnp.zeros_like(y, dtype=jnp.int64)
+  kernel_size = list(kernel_size)
+  stride = list(stride) if stride else kernel_size
+  padding = [padding] * 2 if isinstance(padding, int) else list(padding or [0])
+  dilation = (
+      [dilation] * 2 if isinstance(dilation, int) else list(dilation or [1])
+  )
+  if len(padding) == 1:
+    padding = padding * 2
+  if len(dilation) == 1:
+    dilation = dilation * 2
+  if len(kernel_size) == 1:
+    kernel_size = kernel_size * 2
+  if len(stride) == 1:
+    stride = stride * 2
+  indices = _max_pool2d_indices(
+      self, y, kernel_size, stride, padding, dilation, ceil_mode
+  )
+  return y, indices.astype(jnp.int64)
 
 
 @lower_by_jax(torch.ops.aten.max_pool3d_with_indices.default)
