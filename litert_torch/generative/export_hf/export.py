@@ -805,6 +805,8 @@ def export(
     sampler_top_p: float | None = None,
     sampler_temperature: float | None = None,
     sampler_top_k: int | None = None,
+    thought_channel_start: str | None = None,
+    thought_channel_end: str | None = None,
     aot_backend: str | None = None,
     aot_soc_model: str | None = None,
     aot_compilation_config_dict: dict[str, Any] | None = None,
@@ -977,6 +979,12 @@ def export(
     sampler_top_p: The top_p sampling parameter.
     sampler_temperature: The temperature sampling parameter.
     sampler_top_k: The top_k sampling parameter.
+    thought_channel_start: Explicit opening delimiter for the `thought` channel
+      in `LlmMetadata.channels` (e.g. `'<think>'` or `'[THINK]'`). Must be set
+      together with `thought_channel_end`.
+    thought_channel_end: Explicit closing delimiter for the `thought` channel in
+      `LlmMetadata.channels` (e.g. `'</think>'` or `'[/THINK]'`). Must be set
+      together with `thought_channel_start`.
     aot_backend: The NPU backend to AOT compile the model for.
     aot_soc_model: The NPU SoC model to AOT compile for.
     aot_compilation_config_dict: Additional configuration options for AOT

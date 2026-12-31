@@ -265,6 +265,8 @@ class ExportableModuleConfig:
   sampler_temperature: float | None = None
   sampler_top_k: int | None = None
   jinja_chat_template_override: str | None = None
+  thought_channel_start: str | None = None
+  thought_channel_end: str | None = None
   use_random_weights: bool = False
 
   experimental_lightweight_conversion: bool = False

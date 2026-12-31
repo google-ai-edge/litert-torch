@@ -1355,5 +1355,195 @@ class BuildLlmMetadataStopTokenTest(parameterized.TestCase):
     self.assertEqual(written, [1, 106] + expected_strs)
 
 
+class BuildLlmMetadataThoughtChannelTest(parameterized.TestCase):
+
+  def _build(
+      self,
+      *,
+      chat_templates,
+      tokenizer_chat_template=None,
+      thought_channel_start=None,
+      thought_channel_end=None,
+      model_type_override="generic",
+  ):
+    tokenizer = _FakeTokenizer(
+        bos_token=None,
+        bos_token_id=None,
+        prepends_bos=False,
+    )
+    tokenizer.chat_template = tokenizer_chat_template
+    source_artifacts = export_lib.SourceModelArtifacts(
+        model=types.SimpleNamespace(generation_config=None),  # pyrefly: ignore[bad-argument-type]
+        model_config=types.SimpleNamespace(model_type="generic"),  # pyrefly: ignore[bad-argument-type]
+        text_model_config=types.SimpleNamespace(model_type="generic"),  # pyrefly: ignore[bad-argument-type]
+        tokenizer=tokenizer,  # pyrefly: ignore[bad-argument-type]
+    )
+    export_config = exportable_module.ExportableModuleConfig(
+        model="test-model",
+        thought_channel_start=thought_channel_start,
+        thought_channel_end=thought_channel_end,
+    )
+    return litert_lm_builder.build_llm_metadata(
+        source_model_artifacts=source_artifacts,
+        export_config=export_config,
+        chat_templates=chat_templates,
+        exported_model_artifacts=export_lib.ExportedModelArtifacts(),
+        litert_lm_model_type_override=model_type_override,
+    )
+
+  @parameterized.named_parameters(
+      (
+          "jinja_xml_think",
+          "<|assistant|><think>\n{{ content }}</think>",
+          None,
+          "<think>",
+          "</think>",
+      ),
+      (
+          "structured_tokenizer_xml_think",
+          (("", ""), ("<|user|>", ""), ("<|assistant|>", "<|end|>")),
+          "{% if enable_thinking %}<think>{% endif %}{{ content }}",
+          "<think>",
+          "</think>",
+      ),
+      (
+          "structured_model_prefix_xml_think",
+          (("", ""), ("<|user|>", ""), ("<|assistant|><think>\n", "<|end|>")),
+          None,
+          "<think>",
+          "</think>",
+      ),
+      (
+          "jinja_bracket_think",
+          "[INST]{{ content }}[/INST][THINK]",
+          None,
+          "[THINK]",
+          "[/THINK]",
+      ),
+      (
+          "structured_tokenizer_bracket_think",
+          (("", ""), ("[INST]", "[/INST]"), ("", "</s>")),
+          "[INST]{{ content }}[/INST][THINK]",
+          "[THINK]",
+          "[/THINK]",
+      ),
+  )
+  def test_auto_detects_thought_channel(
+      self,
+      chat_templates,
+      tokenizer_chat_template,
+      expected_start,
+      expected_end,
+  ):
+    meta = self._build(
+        chat_templates=chat_templates,
+        tokenizer_chat_template=tokenizer_chat_template,
+    )
+    self.assertLen(meta.channels, 1)
+    self.assertEqual(meta.channels[0].channel_name, "thought")
+    self.assertEqual(meta.channels[0].start, expected_start)
+    self.assertEqual(meta.channels[0].end, expected_end)
+
+  def test_explicit_thought_channel_declares_custom_markers(self):
+    meta = self._build(
+        chat_templates=_EMPTY_CHAT_TEMPLATES,
+        tokenizer_chat_template="<|user|>{{ content }}<|assistant|>",
+        thought_channel_start="<|thought|>",
+        thought_channel_end="<|/thought|>",
+    )
+    self.assertLen(meta.channels, 1)
+    self.assertEqual(meta.channels[0].channel_name, "thought")
+    self.assertEqual(meta.channels[0].start, "<|thought|>")
+    self.assertEqual(meta.channels[0].end, "<|/thought|>")
+
+  def test_explicit_thought_channel_overrides_builder_channel(self):
+    def _fake_builder(
+        source_model_artifacts,
+        export_config,
+        exported_model_artifacts,
+        llm_metadata,
+    ):
+      del source_model_artifacts, export_config, exported_model_artifacts
+      ch = llm_metadata.channels.add()
+      ch.channel_name = "thought"
+      ch.start = "<|channel>thought\n"
+      ch.end = "<channel|>"
+      return llm_metadata
+
+    with mock.patch.object(
+        litert_lm_builder.metadata_builder_lib,
+        "get_metadata_builder",
+        return_value=_fake_builder,
+    ):
+      meta = self._build(
+          chat_templates="<|assistant|><think>",
+          thought_channel_start="[THINK]",
+          thought_channel_end="[/THINK]",
+          model_type_override=None,
+      )
+    self.assertLen(meta.channels, 1)
+    self.assertEqual(meta.channels[0].channel_name, "thought")
+    self.assertEqual(meta.channels[0].start, "[THINK]")
+    self.assertEqual(meta.channels[0].end, "[/THINK]")
+
+  def test_preserves_builder_channels_without_explicit_override(self):
+    def _fake_builder(
+        source_model_artifacts,
+        export_config,
+        exported_model_artifacts,
+        llm_metadata,
+    ):
+      del source_model_artifacts, export_config, exported_model_artifacts
+      ch = llm_metadata.channels.add()
+      ch.channel_name = "thought"
+      ch.start = "<|channel>thought\n"
+      ch.end = "<channel|>"
+      return llm_metadata
+
+    with mock.patch.object(
+        litert_lm_builder.metadata_builder_lib,
+        "get_metadata_builder",
+        return_value=_fake_builder,
+    ):
+      meta = self._build(
+          chat_templates="<|assistant|><think>",
+          model_type_override=None,
+      )
+    self.assertLen(meta.channels, 1)
+    self.assertEqual(meta.channels[0].start, "<|channel>thought\n")
+    self.assertEqual(meta.channels[0].end, "<channel|>")
+
+  @parameterized.named_parameters(
+      ("only_start", "<think>", None),
+      ("only_end", None, "</think>"),
+      ("empty_start", "", "</think>"),
+      ("empty_end", "<think>", ""),
+  )
+  def test_invalid_explicit_thought_channel_raises(self, start, end):
+    with self.assertRaises(ValueError):
+      self._build(
+          chat_templates=_EMPTY_CHAT_TEMPLATES,
+          thought_channel_start=start,
+          thought_channel_end=end,
+      )
+
+  def test_warns_when_template_mentions_thinking_without_known_markers(self):
+    with self.assertLogs(level="WARNING") as logs:
+      meta = self._build(
+          chat_templates=_EMPTY_CHAT_TEMPLATES,
+          tokenizer_chat_template=(
+              "{% if enable_thinking %}<|custom_reason|>{% endif %}"
+          ),
+      )
+    self.assertEmpty(meta.channels)
+    self.assertIn("thought_channel_start", "\n".join(logs.output))
+
+  def test_plain_template_emits_no_channel(self):
+    meta = self._build(
+        chat_templates="<|user|>{{ content }}<|assistant|>",
+    )
+    self.assertEmpty(meta.channels)
+
+
 if __name__ == "__main__":
   absltest.main()
