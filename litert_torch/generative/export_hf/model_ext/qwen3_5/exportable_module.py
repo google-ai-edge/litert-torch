@@ -131,7 +131,12 @@ class Qwen3_5StaticModelHFWrapper(nn.Module):
     if positions.ndim == 1:
       positions = positions.unsqueeze(0)
 
-    if valid_mask is None and tokens.shape[1] > 1 and input_ids is not None:
+    if (
+        valid_mask is None
+        and isinstance(tokens.shape[1], int)
+        and tokens.shape[1] > 1
+        and input_ids is not None
+    ):
       pad_token_id = getattr(self.config, "pad_token_id", None)
       if pad_token_id is not None and pad_token_id >= 0:
         valid_mask = (tokens != pad_token_id).to(torch.float32)
@@ -204,7 +209,13 @@ class Qwen3_5ExportableMixin:
   def _update_sample_masks(self, sample_dict: Dict[str, Any]) -> Dict[str, Any]:
     for sample_list in sample_dict.values():
       for sample in sample_list:
-        if "mask" in sample and "input_pos" in sample:
+        # With dynamic shapes, each sample is an `(inputs, dynamic_shapes)`
+        # pair whose `dynamic_shapes` has the same keys, so skip non-tensors.
+        if not isinstance(sample, dict) or not isinstance(
+            sample.get("mask"), torch.Tensor
+        ):
+          continue
+        if "input_pos" in sample:
           if "tokens" in sample:
             seq_len = sample["tokens"].shape[1]
             device = sample["tokens"].device
