@@ -168,29 +168,46 @@ _MASK_IO_TENSOR_REGEX = re.compile(
 
 
 def _scale_calibration_results(
-    calibration_result: dict[str, Any], scale_factor: float
+    calibration_result: dict[str, Any],
+    scale_factor: float,
+    scale_overrides: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-  """Scales the calibration min/max ranges by a scale factor."""
-  if scale_factor == 1.0:
+  """Scales calibration min/max ranges globally and/or by per-tensor regex overrides."""
+  if scale_factor == 1.0 and not scale_overrides:
     return calibration_result
 
-  print(f'--- Scaling calibration ranges by factor {scale_factor} ...')
+  compiled_overrides = [
+      (re.compile(pattern), factor)
+      for pattern, factor in (scale_overrides or {}).items()
+  ]
+  print(
+      f'--- Scaling calibration ranges (default={scale_factor},'
+      f' overrides={len(compiled_overrides)}) ...'
+  )
   scaled_result = {}
   for tensor_name, qsv in calibration_result.items():
     scaled_qsv = qsv.copy()
     if _MASK_IO_TENSOR_REGEX.search(tensor_name):
       scaled_result[tensor_name] = scaled_qsv
       continue
+    factor = scale_factor
+    for pattern, override_factor in compiled_overrides:
+      if pattern.search(tensor_name):
+        factor = override_factor
+        break
+    if factor == 1.0:
+      scaled_result[tensor_name] = scaled_qsv
+      continue
     if 'min' in qsv:
       min_val = qsv['min']
       scaled_min = np.where(
-          min_val < 0, min_val * scale_factor, min_val * (2.0 - scale_factor)
+          min_val < 0, min_val * factor, min_val * (2.0 - factor)
       )
       scaled_qsv['min'] = scaled_min
     if 'max' in qsv:
       max_val = qsv['max']
       scaled_max = np.where(
-          max_val > 0, max_val * scale_factor, max_val * (2.0 - scale_factor)
+          max_val > 0, max_val * factor, max_val * (2.0 - factor)
       )
       scaled_qsv['max'] = scaled_max
     scaled_result[tensor_name] = scaled_qsv
@@ -259,6 +276,9 @@ def quantize(
     use_float_input_output_normalizer: bool = False,
     skip_mlir_passes: bool = True,
     calibration_range_scale: float = 1.0,
+    calibration_range_scale_overrides: dict[str, float] | None = None,
+    float_output_signature_regex: str | None = None,
+    no_quantize_regexes: list[str] | None = None,
     calibration_dir: str | None = None,
     quantization_recipe: str | None = None,
     kv_cache_k_name_pattern: list[str] | None = None,
@@ -331,9 +351,11 @@ def quantize(
   )
   print(f'Loaded calibration results for {len(calibration_result)} tensors.')
 
-  if calibration_range_scale != 1.0:
+  if calibration_range_scale != 1.0 or calibration_range_scale_overrides:
     calibration_result = _scale_calibration_results(
-        calibration_result, calibration_range_scale
+        calibration_result,
+        calibration_range_scale,
+        scale_overrides=calibration_range_scale_overrides,
     )
 
   aux_calibration_result = None
@@ -344,9 +366,11 @@ def quantize(
     aux_calibration_result, _ = calibration_utils.load_calibration_results(
         aux_calibration_path
     )
-    if calibration_range_scale != 1.0:
+    if calibration_range_scale != 1.0 or calibration_range_scale_overrides:
       aux_calibration_result = _scale_calibration_results(
-          aux_calibration_result, calibration_range_scale
+          aux_calibration_result,
+          calibration_range_scale,
+          scale_overrides=calibration_range_scale_overrides,
       )
 
   _symmetrize_mask_and_logits_calibration(
@@ -368,6 +392,28 @@ def quantize(
 
   print(f'--- Initializing Quantizer for model: {model_path} ...')
   q_main = quantizer.Quantizer(model_path)
+  tensors_to_skip = (
+      quant_utils.get_output_tensors_to_skip(
+          q_main, float_output_signature_regex
+      )
+      if float_output_signature_regex
+      else set()
+  )
+  if tensors_to_skip:
+    print(
+        '--- Registering custom OUTPUT override skipping'
+        f' {len(tensors_to_skip)} signature output tensor(s) matching'
+        f' {float_output_signature_regex!r}...'
+    )
+  algorithm_manager.register_quantized_op(
+      algorithm_key=algorithm_manager.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+      tfl_op_name=qtyping.TFLOperationName.OUTPUT,
+      init_qsv_func=naive_min_max_quantize.init_qsvs,
+      calibration_func=naive_min_max_quantize.min_max_calibrate,
+      materialize_func=quant_utils.get_custom_materialize_output(
+          tensors_to_skip
+      ),
+  )
   if quantization_recipe:
     q_main.load_quantization_recipe(quantization_recipe)
   else:
@@ -375,6 +421,7 @@ def quantize(
         q_main,
         allow_float_operations=use_float_input_output_normalizer,
         a16w8=True,
+        no_quantize_regexes=no_quantize_regexes,
     )
 
   print('--- Running main model quantization...')
@@ -400,18 +447,25 @@ def quantize(
   if aux_model_path and aux_calibration_result:
     print(f'--- Initializing Quantizer for aux model: {aux_model_path} ...')
     q_aux = quantizer.Quantizer(aux_model_path)
+    # Restore default INPUT/OUTPUT materialization for aux model (main model
+    # skips embeddings and optional float outputs).
+    algorithm_manager.register_quantized_op(
+        algorithm_key=algorithm_manager.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+        tfl_op_name=qtyping.TFLOperationName.INPUT,
+        init_qsv_func=naive_min_max_quantize.init_qsvs,
+        calibration_func=naive_min_max_quantize.min_max_calibrate,
+        materialize_func=quant_utils.get_custom_materialize_input(''),
+    )
+    algorithm_manager.register_quantized_op(
+        algorithm_key=algorithm_manager.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
+        tfl_op_name=qtyping.TFLOperationName.OUTPUT,
+        init_qsv_func=naive_min_max_quantize.init_qsvs,
+        calibration_func=naive_min_max_quantize.min_max_calibrate,
+        materialize_func=quant_utils.get_custom_materialize_output(set()),
+    )
     if quantization_recipe:
       q_aux.load_quantization_recipe(quantization_recipe)
     else:
-      # Restore default INPUT materialization for aux model (main model skips
-      # embeddings).
-      algorithm_manager.register_quantized_op(
-          algorithm_key=algorithm_manager.AlgorithmName.MIN_MAX_UNIFORM_QUANT,
-          tfl_op_name=qtyping.TFLOperationName.INPUT,
-          init_qsv_func=naive_min_max_quantize.init_qsvs,
-          calibration_func=naive_min_max_quantize.min_max_calibrate,
-          materialize_func=quant_utils.get_custom_materialize_input(''),
-      )
       # Quantize graph outputs, KV cache updates, and inputs to 16-bit
       for op in [
           qtyping.TFLOperationName.OUTPUT,

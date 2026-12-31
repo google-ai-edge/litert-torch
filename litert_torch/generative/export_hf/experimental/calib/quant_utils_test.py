@@ -347,6 +347,52 @@ class QuantUtilsChatTemplateTest(absltest.TestCase):
         weight_num_bits=8,
     )
 
+  def test_scale_calibration_results_with_per_tensor_overrides(self):
+    calibration_result = {
+        "prefill_128_mask_global": {
+            "min": np.array([-100.0], dtype=np.float32),
+            "max": np.array([0.0], dtype=np.float32),
+        },
+        "decode_logits_output": {
+            "min": np.array([-10.0], dtype=np.float32),
+            "max": np.array([20.0], dtype=np.float32),
+        },
+        "decoder_layer_0_activation": {
+            "min": np.array([-4.0], dtype=np.float32),
+            "max": np.array([8.0], dtype=np.float32),
+        },
+    }
+    scaled = quantize_lib._scale_calibration_results(
+        calibration_result,
+        scale_factor=1.0,
+        scale_overrides={r"logits_output$": 1.25},
+    )
+    np.testing.assert_allclose(
+        scaled["prefill_128_mask_global"]["min"], [-100.0]
+    )
+    np.testing.assert_allclose(scaled["decode_logits_output"]["min"], [-12.5])
+    np.testing.assert_allclose(scaled["decode_logits_output"]["max"], [25.0])
+    np.testing.assert_allclose(
+        scaled["decoder_layer_0_activation"]["min"], [-4.0]
+    )
+    np.testing.assert_allclose(
+        scaled["decoder_layer_0_activation"]["max"], [8.0]
+    )
+
+  def test_add_main_model_quant_recipe_no_quantize_regexes(self):
+    mock_q = mock.MagicMock()
+    quant_utils.add_main_model_quant_recipe(
+        mock_q,
+        allow_float_operations=False,
+        a16w8=True,
+        no_quantize_regexes=[r"decode_logits_output$"],
+    )
+    mock_q.update_quantization_recipe.assert_any_call(
+        regex=r"decode_logits_output$",
+        operation_name=qtyping.TFLOperationName.ALL_SUPPORTED,
+        algorithm_key=quantizer.AlgorithmName.NO_QUANTIZE,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

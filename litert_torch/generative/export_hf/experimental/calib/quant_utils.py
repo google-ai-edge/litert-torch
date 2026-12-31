@@ -475,6 +475,7 @@ def add_main_model_quant_recipe(
     allow_float_operations: bool = True,
     a16w8: bool = False,
     attn_bits: int = 0,
+    no_quantize_regexes: list[str] | None = None,
 ) -> quantizer.Quantizer:
   """Adds the quantization recipe for the main model."""
   activation_num_bits = 16 if a16w8 else 8
@@ -545,6 +546,17 @@ def add_main_model_quant_recipe(
     q = _add_stablehlo_composite_graph_recipe(
         q, activation_num_bits=norm_activation_num_bits
     )
+
+  if no_quantize_regexes:
+    # Note: ai-edge-quantizer matches `regex` against op output tensor names
+    # (e.g. `decode_logits_output$`), not PyTorch module names.
+    for regex in no_quantize_regexes:
+      print(f'--- Keeping ops matching {regex!r} unquantized (NO_QUANTIZE).')
+      q.update_quantization_recipe(
+          regex=regex,
+          operation_name=qtyping.TFLOperationName.ALL_SUPPORTED,
+          algorithm_key=quantizer.AlgorithmName.NO_QUANTIZE,
+      )
 
   return q
 
