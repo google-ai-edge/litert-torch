@@ -931,6 +931,13 @@ def package_any2any_model(
       )
   )
   builder.add_any2any_metadata(any2any_metadata_path)
+  if hasattr(any2any_model, 'get_executor_metadata'):
+    executor_metadata = any2any_model.get_executor_metadata(export_config)
+    if executor_metadata is not None:
+      executor_metadata_path = os.path.join(work_dir, 'executor_metadata.pb')  # pyrefly: ignore[no-matching-overload]
+      with open(executor_metadata_path, 'wb') as f:
+        f.write(executor_metadata.SerializeToString())
+      builder.add_executor_metadata(executor_metadata_path)
   if tokenizer_model_path:
     if tokenizer_model_path.endswith('.json'):
       builder.add_hf_tokenizer(tokenizer_model_path)
@@ -950,9 +957,17 @@ def package_any2any_model(
         submodel_path,
     ) in exported_model_artifacts.additional_model_paths.items():
       if name in section_types:
+        add_kwargs: dict[str, Any] = {}
+        if name == 'llm_backbone':
+          prefer_act = get_prefill_decode_prefer_activation_type(
+              source_model_artifacts.model_config, export_config
+          )
+          if prefer_act is not None:
+            add_kwargs['prefer_activation_type'] = prefer_act
         builder.add_tflite_model(
             submodel_path,
             section_types[name],
+            **add_kwargs,
         )
       elif submodel_path.endswith('.bin'):
         builder.add_generic_binary_data(

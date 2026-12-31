@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 import copy
 import dataclasses
@@ -24,6 +25,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 from typing import Any
 
 import huggingface_hub
@@ -31,25 +33,37 @@ import litert_torch
 from litert_torch._convert import interface as converter_utils
 from litert_torch.generative.export_hf.core import attention as _  # pylint: disable=unused-import
 from litert_torch.generative.export_hf.core import cache as _  # pylint: disable=unused-import
+from litert_torch.generative.export_hf.core import checkpoint_utils
 from litert_torch.generative.export_hf.core import exportable_module_config
+from litert_torch.generative.export_hf.core import path_utils
+from litert_torch.generative.export_hf.core import quantization_layer
 from litert_torch.generative.export_hf.core import weights_loader as weights_loader_lib
 from litert_torch.generative.export_hf.core.external_emb import exportable_module as external_emb_module
 from litert_torch.generative.export_hf.model_ext import patches as model_ext_patches
+from litert_torch.generative.export_hf.model_ext.minicpm_o import backbone_5_5
+from litert_torch.generative.export_hf.model_ext.minicpm_o import compressed_tensors_prequant
 from litert_torch.generative.export_hf.model_ext.minicpm_o import encoders
 from litert_torch.generative.export_hf.model_ext.minicpm_o import tts
 from litert_torch.generative.export_hf.model_ext.minicpm_o import vocoder
 from litert_torch.generative.export_hf.model_ext.minicpm_o import weights_utils
 from litert_torch.generative.export_hf.model_ext.qwen3 import patch as _  # pylint: disable=unused-import
+from litert_torch.generative.export_hf.model_ext.qwen3_5 import extension as qwen3_5_ext
 import safetensors
 import torch
 import transformers
+from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 
 try:
   from litert_lm_builder.runtime.proto import any2any_metadata_pb2
   from litert_lm_builder.runtime.proto import any2any_model_type_pb2
+  from litert_lm_builder.runtime.proto import executor_metadata_pb2
 except ImportError:
   any2any_metadata_pb2 = None
   any2any_model_type_pb2 = None
+  executor_metadata_pb2 = None
+
+# Ensure `compressed-tensors` pre-quantization handler is registered.
+compressed_tensors_prequant.register()
 
 # Re-export public module classes and helpers for backward compatibility.
 _LARGE_TENSOR_NUMEL_THRESHOLD = weights_utils.LARGE_TENSOR_NUMEL_THRESHOLD
@@ -92,6 +106,75 @@ _MINICPMO_EXTRA_KWARGS = (
     "vocoder_up_layers",
 )
 exportable_module_config.register_extra_kwargs_keys(_MINICPMO_EXTRA_KWARGS)
+
+_MAX_PROTO_INT32 = (1 << 31) - 1
+
+_MINICPM_O_EXTENSION_VARINT_FIELDS: tuple[tuple[str, int, bool], ...] = (
+    ("tts_text_eos_token_id", 21, False),
+    ("tts_audio_bos_token_id", 22, False),
+    ("vision_size_divisor", 23, False),
+    ("vision_use_superblock4x4", 24, True),
+    ("max_num_tokens", 25, False),
+)
+
+
+def _encode_proto_varint(value: int) -> bytes:
+  """Encodes a non-negative int32/bool value as an unsigned protobuf varint."""
+  if value < 0 or value > _MAX_PROTO_INT32:
+    raise ValueError(
+        f"Expected varint value in [0, {_MAX_PROTO_INT32}], got {value}."
+    )
+  out = bytearray()
+  remaining = value
+  while remaining >= 0x80:
+    out.append((remaining & 0x7F) | 0x80)
+    remaining >>= 7
+  out.append(remaining)
+  return bytes(out)
+
+
+def _apply_minicpm_o_extension_fields(
+    minicpm_proto: any2any_model_type_pb2.MiniCpmO,
+    extension_values: Mapping[str, int | bool],
+) -> None:
+  """Applies MiniCPM-o 5.5 fields (21..25), falling back to wire varints.
+
+  Uses declared proto attributes when present on `MiniCpmO` and otherwise merges
+  range-checked int32/bool wire varint fields so `export_hf` works before the
+  schema update lands in `any2any_model_type.proto`.
+
+  Args:
+    minicpm_proto: Target `MiniCpmO` protobuf message to update in place.
+    extension_values: Mapping from extension field name to integer/bool value.
+  """
+  # TODO(weiyiw): Pass fields 21..25 directly as MiniCpmO keyword arguments
+  # once any2any_model_type.proto declares them.
+  declared_fields = minicpm_proto.DESCRIPTOR.fields_by_name
+  wire = bytearray()
+  for field_name, field_number, is_bool in _MINICPM_O_EXTENSION_VARINT_FIELDS:
+    value = extension_values.get(field_name)
+    if value is None:
+      continue
+    if is_bool:
+      typed_val: int | bool = bool(value)
+      wire_val = 1 if typed_val else 0
+    else:
+      if isinstance(value, bool):
+        raise ValueError(f"Expected int32 for {field_name}, got bool.")
+      int_val = int(value)
+      if int_val < 0 or int_val > _MAX_PROTO_INT32:
+        raise ValueError(
+            f"Expected {field_name} in [0, {_MAX_PROTO_INT32}], got {int_val}."
+        )
+      typed_val = int_val
+      wire_val = int_val
+    if field_name in declared_fields:
+      setattr(minicpm_proto, field_name, typed_val)
+    else:
+      wire.extend(_encode_proto_varint(field_number << 3))
+      wire.extend(_encode_proto_varint(wire_val))
+  if wire:
+    minicpm_proto.MergeFromString(bytes(wire))
 
 _DEFAULT_MINICPMO_CONFIG: dict[str, Any] = {
     "model_type": "minicpmo",
@@ -305,10 +388,45 @@ class MiniCpmO:
     elif os.path.exists(index_st):
       with open(index_st, "r") as f:
         index_data = json.load(f)
+      validated_shards: dict[str, str] = {}
       for k, shard in index_data.get("weight_map", {}).items():
-        shard_path = os.path.join(self.model_dir, shard)
-        if os.path.exists(shard_path):
+        if shard not in validated_shards:
+          validated_shards[shard] = path_utils.validate_contained_path(
+              self.model_dir, shard, require_exists=False
+          )
+        shard_path = validated_shards[shard]
+        if os.path.isfile(shard_path):
           self._weight_map[k] = shard_path
+
+  def _is_5_5(self) -> bool:
+    """Returns whether this checkpoint is MiniCPM-o 5.5 (Qwen3.5 MoE)."""
+    return backbone_5_5.is_minicpm_o_5_5_config(self._config)
+
+  def _submodel_quant_recipe(
+      self,
+      export_config: exportable_module_config.ExportableModuleConfig,
+      specific_recipe: str | None = None,
+  ) -> str | None:
+    """Resolves quantization recipe for non-LLM submodels.
+
+    For pre-quantized MiniCPM-o 5.5 checkpoints (`quantization_recipe=None`),
+    defaults non-LLM submodels (vision, audio, text embedder, TTS, vocoder) to
+    `dynamic_wi8_afp32` unless overridden or running with random weights.
+
+    Args:
+      export_config: Export configuration for the current export run.
+      specific_recipe: Optional submodel-specific quantization recipe override.
+
+    Returns:
+      Resolved quantization recipe string, or `None` for unquantized export.
+    """
+    if specific_recipe is not None:
+      return specific_recipe
+    if export_config.quantization_recipe is not None:
+      return export_config.quantization_recipe
+    if self._is_5_5() and not export_config.use_random_weights:
+      return "dynamic_wi8_afp32"
+    return None
 
   def _require_weights_or_random(
       self, export_config: exportable_module_config.ExportableModuleConfig
@@ -388,19 +506,46 @@ class MiniCpmO:
         )
     )
 
-    mod = encoders.MiniCpmOVisionEncoderModule(
-        vision_hidden_size=vision_hidden,
-        vision_intermediate_size=vision_inter,
-        vision_num_layers=vision_layers,
-        vision_num_heads=vision_heads,
-        patch_size=patch_size,
-        max_patches=max_patches,
-        query_num=query_num,
-        llm_hidden_size=llm_hidden,
-    ).eval()
-    encoders.load_vision_encoder_weights(
-        mod, self._state_dict, self._weight_map, strict=strict
-    )
+    mod: torch.nn.Module
+    if self._is_5_5():
+      if num_patches % 16 != 0:
+        num_patches = ((num_patches + 15) // 16) * 16
+      insert_layer_id = int(
+          export_config.extra_kwargs.get(
+              "vision_insert_layer_id", self._config.get("insert_layer_id", 6)
+          )
+      )
+      layer_norm_eps = float(v_cfg.get("layer_norm_eps", 1e-6))
+      mod_5_5 = encoders.MiniCpmO55VisionEncoderModule(
+          vision_hidden_size=vision_hidden,
+          vision_intermediate_size=vision_inter,
+          vision_num_layers=vision_layers,
+          vision_num_heads=vision_heads,
+          patch_size=patch_size,
+          max_patches=max_patches,
+          llm_hidden_size=llm_hidden,
+          insert_layer_id=insert_layer_id,
+          layer_norm_eps=layer_norm_eps,
+      ).eval()
+      encoders.load_minicpm_o_5_5_vision_encoder_weights(
+          mod_5_5, self._state_dict, self._weight_map, strict=strict
+      )
+      mod = mod_5_5
+    else:
+      mod_4_5 = encoders.MiniCpmOVisionEncoderModule(
+          vision_hidden_size=vision_hidden,
+          vision_intermediate_size=vision_inter,
+          vision_num_layers=vision_layers,
+          vision_num_heads=vision_heads,
+          patch_size=patch_size,
+          max_patches=max_patches,
+          query_num=query_num,
+          llm_hidden_size=llm_hidden,
+      ).eval()
+      encoders.load_vision_encoder_weights(
+          mod_4_5, self._state_dict, self._weight_map, strict=strict
+      )
+      mod = mod_4_5
 
     sample_kwargs = {
         "pixel_values": torch.zeros(
@@ -414,10 +559,8 @@ class MiniCpmO:
     litert_torch.convert(mod, sample_kwargs=sample_kwargs).export(out_path)
     del mod
     gc.collect()
-    quant_recipe = (
-        export_config.vision_encoder_quantization_recipe
-        if export_config.vision_encoder_quantization_recipe is not None
-        else export_config.quantization_recipe
+    quant_recipe = self._submodel_quant_recipe(
+        export_config, export_config.vision_encoder_quantization_recipe
     )
     return weights_utils.maybe_quantize(out_path, quant_recipe)
 
@@ -486,10 +629,8 @@ class MiniCpmO:
     litert_torch.convert(mod, sample_kwargs=sample_kwargs).export(out_path)
     del mod
     gc.collect()
-    quant_recipe = (
-        export_config.audio_encoder_quantization_recipe
-        if export_config.audio_encoder_quantization_recipe is not None
-        else export_config.quantization_recipe
+    quant_recipe = self._submodel_quant_recipe(
+        export_config, export_config.audio_encoder_quantization_recipe
     )
     return weights_utils.maybe_quantize(out_path, quant_recipe)
 
@@ -498,7 +639,7 @@ class MiniCpmO:
       output_dir: str,
       export_config: exportable_module_config.ExportableModuleConfig,
   ) -> str:
-    """Exports Qwen3/Qwen2 text token embedding lookup table to TFLite.
+    """Exports Qwen3.5/Qwen3/Qwen2 text token embedding lookup table to TFLite.
 
     Args:
       output_dir: Directory where the exported `.tflite` file is written.
@@ -511,6 +652,66 @@ class MiniCpmO:
     strict = not export_config.use_random_weights
     vocab_size = int(self._config.get("vocab_size", 151748))
     llm_hidden = int(self._config.get("hidden_size", 4096))
+
+    if (
+        self._is_5_5()
+        and strict
+        and bool(export_config.use_v2)
+        and "llm.model.embed_tokens.weight" in self._weight_map
+    ):
+      out_path = os.path.join(output_dir, "text_embedder_int4.tflite")
+      checkpoint_utils.list_safetensors_shards(self.model_dir)
+      with weights_loader_lib.init_params_on_meta():
+        mod_v2 = encoders.MiniCpmOTextEmbedderModule(
+            vocab_size=vocab_size, llm_hidden_size=llm_hidden
+        ).eval()
+      base_loader = weights_loader_lib.HFCheckpointWeightsLoader(
+          self.model_dir,
+          extra_prefixes=("llm.model.", "llm."),
+      )
+      quant_cfg = self._config.get("quantization_config") or {
+          "quant_method": "compressed-tensors",
+      }
+      v2_loader = quantization_layer.prepare_quantized_model_for_export(
+          mod_v2, quant_cfg, base_loader, export_config=export_config
+      )
+      sample_kwargs = {
+          "token_ids": torch.zeros(1, 1, dtype=torch.int32, device="meta")
+      }
+      with (
+          tempfile.TemporaryDirectory(
+              prefix="text_embedder_intermediates_", dir=output_dir
+          ) as intermediates_dir,
+          contextlib.ExitStack() as stack,
+      ):
+        stack.enter_context(
+            quantization_layer.prepare_quantized_export_modules(
+                v2_loader, mod_v2
+            )
+        )
+        active_loader = stack.enter_context(
+            weights_loader_lib.prepare_for_export(v2_loader, mod_v2)
+        )
+        converter = converter_utils.Converter()
+        converter.add_signature(
+            "serving_default",
+            mod_v2.eval(),
+            sample_kwargs=sample_kwargs,
+        )
+        converter.convert(
+            lightweight_conversion=export_config.experimental_lightweight_conversion,
+            strict_export=False,
+            use_v2=True,
+            delete_in_memory_params=True,
+            allow_reuse_intermediates=False,
+            weights_loader=active_loader,
+            export_dir=intermediates_dir,
+            output_file_path=out_path,
+        )
+      del mod_v2
+      gc.collect()
+      return out_path
+
     mod = encoders.MiniCpmOTextEmbedderModule(
         vocab_size=vocab_size, llm_hidden_size=llm_hidden
     ).eval()
@@ -524,6 +725,197 @@ class MiniCpmO:
     del mod
     gc.collect()
     return weights_utils.maybe_quantize(
+        out_path, self._submodel_quant_recipe(export_config)
+    )
+
+  def _build_5_5_llm_config(
+      self, export_config: exportable_module_config.ExportableModuleConfig
+  ):
+    """Builds `Qwen3_5MoeTextConfig` honoring test overrides."""
+    cfg_dict = copy.deepcopy(self._config)
+    default_layers = (
+        min(int(cfg_dict.get("num_hidden_layers", 2)), 2)
+        if export_config.use_random_weights
+        else int(cfg_dict.get("num_hidden_layers", 40))
+    )
+    llm_layers = int(
+        export_config.extra_kwargs.get("llm_num_layers", default_layers)
+    )
+    cfg_dict["num_hidden_layers"] = llm_layers
+    raw_layer_types = cfg_dict.get("layer_types")
+    if isinstance(raw_layer_types, list) and len(raw_layer_types) >= llm_layers:
+      cfg_dict["layer_types"] = raw_layer_types[:llm_layers]
+    if export_config.use_random_weights:
+      cfg_dict["num_experts"] = min(int(cfg_dict.get("num_experts", 4)), 4)
+      cfg_dict["num_experts_per_tok"] = min(
+          int(cfg_dict.get("num_experts_per_tok", 2)),
+          int(cfg_dict["num_experts"]),
+      )
+      cfg_dict["moe_intermediate_size"] = min(
+          int(cfg_dict.get("moe_intermediate_size", 64)), 64
+      )
+      cfg_dict["shared_expert_intermediate_size"] = min(
+          int(cfg_dict.get("shared_expert_intermediate_size", 64)), 64
+      )
+    llm_config = backbone_5_5.build_minicpm_o_5_5_text_config(cfg_dict)
+    # pylint: disable=protected-access
+    llm_config._attn_implementation = "lrt_transposed_attention"
+    # pylint: enable=protected-access
+    return llm_config
+
+  def _export_llm_backbone_5_5(
+      self,
+      output_dir: str,
+      export_config: exportable_module_config.ExportableModuleConfig,
+  ) -> str:
+    """Exports MiniCPM-o 5.5 Qwen3.5-MoE backbone (`prefill_*` + `decode`)."""
+    strict = not export_config.use_random_weights
+    llm_config = self._build_5_5_llm_config(export_config)
+    tie_word_embeddings = bool(
+        getattr(llm_config, "tie_word_embeddings", False)
+    )
+    has_checkpoint_weights = "llm.lm_head.weight" in self._weight_map or (
+        tie_word_embeddings
+        and "llm.model.embed_tokens.weight" in self._weight_map
+    )
+    use_v2 = strict and bool(export_config.use_v2) and has_checkpoint_weights
+    qwen35_ext = qwen3_5_ext.Qwen3_5Extension()
+
+    quant_config = quantization_layer.get_quantization_config(llm_config)
+    is_prequant = (
+        use_v2
+        and quantization_layer.is_supported_quantization_config(quant_config)
+    )
+    if not is_prequant:
+      # pylint: disable=protected-access
+      llm_config._experts_implementation = "litert_moe"
+      # pylint: enable=protected-access
+    weights_loader = None
+    raw_cache_lengths = export_config.cache_lengths or [
+        export_config.cache_length
+    ]
+    if export_config.enable_gpu_dynamic_cache and len(raw_cache_lengths) == 1:
+      cache_lengths = [export_config.cache_length]
+    else:
+      cache_lengths = raw_cache_lengths
+    prefill_lengths = export_config.prefill_lengths or [128]
+    out_path = os.path.join(
+        output_dir,
+        "llm_backbone_prequant.tflite"
+        if is_prequant
+        else "llm_backbone_fp32.tflite",
+    )
+
+    with qwen35_ext.patch_context():
+      if use_v2:
+        checkpoint_utils.list_safetensors_shards(self.model_dir)
+        with weights_loader_lib.init_params_on_meta():
+          qwen_model = modeling_qwen3_5_moe.Qwen3_5MoeForCausalLM(llm_config)
+        qwen_model.eval()
+        base_loader = weights_loader_lib.HFCheckpointWeightsLoader(
+            self.model_dir,
+            tie_word_embeddings=tie_word_embeddings,
+            extra_prefixes=("llm.model.", "llm."),
+            extra_fused_specs=qwen3_5_ext.Qwen3_5Extension.fused_weight_specs,
+            tensor_resolver=qwen35_ext.resolve_checkpoint_tensor,
+            config=llm_config,
+            export_config=export_config,
+        )
+        if is_prequant:
+          weights_loader = (
+              quantization_layer.prepare_quantized_model_for_export(
+                  qwen_model,
+                  quant_config,
+                  base_loader,
+                  export_config=export_config,
+              )
+          )
+        else:
+          weights_loader = base_loader
+        weights_loader_lib.load_persistent_buffers_(qwen_model, weights_loader)
+      else:
+        qwen_model = (
+            modeling_qwen3_5_moe.Qwen3_5MoeForCausalLM(llm_config)
+            .eval()
+            .to(torch.float32)
+        )
+
+      with qwen35_ext.patch_model(qwen_model, export_config):
+        qwen_model.set_attn_implementation("lrt_transposed_attention")
+        signatures = []
+        for cache_len in cache_lengths:
+          iter_config = dataclasses.replace(
+              export_config,
+              cache_length=cache_len,
+              prefill_lengths=prefill_lengths,
+              externalize_embedder=True,
+          )
+          prefill_module = backbone_5_5.MiniCpmO55PrefillExternalEmbedder(
+              qwen_model, iter_config
+          )
+          decode_module = backbone_5_5.MiniCpmO55Any2AnyGenerateModule(
+              qwen_model, iter_config
+          )
+          for module in (prefill_module, decode_module):
+            for sig_name, (inputs, dynamic_shapes) in module.get_sample_inputs(
+                llm_config
+            ).items():
+              if len(cache_lengths) > 1:
+                sig_name = f"{sig_name}_cache_{cache_len}"
+              signatures.append((sig_name, module, inputs, dynamic_shapes))
+
+        signature_modules = list({id(s[1]): s[1] for s in signatures}.values())
+        lightweight = export_config.experimental_lightweight_conversion
+        with contextlib.ExitStack() as stack:
+          active_loader = weights_loader
+          if active_loader is not None:
+            stack.enter_context(
+                quantization_layer.prepare_quantized_export_modules(
+                    active_loader, *signature_modules
+                )
+            )
+            active_loader = stack.enter_context(
+                weights_loader_lib.prepare_for_export(
+                    active_loader, *signature_modules
+                )
+            )
+          converter = converter_utils.Converter()
+          for sig_name, module, inputs, _ in signatures:
+            converter.add_signature(
+                sig_name,
+                module.eval(),
+                sample_kwargs=inputs,
+            )
+          if use_v2:
+            with tempfile.TemporaryDirectory(
+                prefix="llm_backbone_intermediates_", dir=output_dir
+            ) as intermediates_dir:
+              converter.convert(
+                  lightweight_conversion=lightweight,
+                  strict_export=False,
+                  use_v2=True,
+                  delete_in_memory_params=True,
+                  allow_reuse_intermediates=False,
+                  weights_loader=active_loader,
+                  export_dir=intermediates_dir,
+                  output_file_path=out_path,
+                  _litert_converter_flags={
+                      "fold_fp16_casts_into_fully_connected": True,
+                  },
+              )
+          else:
+            lrt_model = converter.convert(
+                lightweight_conversion=lightweight,
+                strict_export=False,
+            )
+            lrt_model.export(out_path)
+            del lrt_model
+
+    del qwen_model
+    gc.collect()
+    if is_prequant:
+      return out_path
+    return weights_utils.maybe_quantize(
         out_path, export_config.quantization_recipe
     )
 
@@ -532,7 +924,7 @@ class MiniCpmO:
       output_dir: str,
       export_config: exportable_module_config.ExportableModuleConfig,
   ) -> str:
-    """Exports Qwen3/Qwen2 LLM backbone (`prefill_*` + `decode`) to TFLite.
+    """Exports Qwen3.5/Qwen3/Qwen2 LLM backbone (`prefill_*` + `decode`).
 
     Args:
       output_dir: Directory where the exported `.tflite` file is written.
@@ -542,6 +934,8 @@ class MiniCpmO:
       Path to the exported LLM backbone `.tflite` file.
     """
     self._require_weights_or_random(export_config)
+    if self._is_5_5():
+      return self._export_llm_backbone_5_5(output_dir, export_config)
     strict = not export_config.use_random_weights
     llm_hidden = int(self._config.get("hidden_size", 4096))
     default_inter = (
@@ -677,7 +1071,13 @@ class MiniCpmO:
               qwen_model, populated, "llm_backbone"
           )
 
-    cache_lengths = export_config.cache_lengths or [export_config.cache_length]
+    raw_cache_lengths = export_config.cache_lengths or [
+        export_config.cache_length
+    ]
+    if export_config.enable_gpu_dynamic_cache and len(raw_cache_lengths) == 1:
+      cache_lengths = [export_config.cache_length]
+    else:
+      cache_lengths = raw_cache_lengths
     prefill_lengths = export_config.prefill_lengths or [128]
 
     out_path = os.path.join(output_dir, "llm_backbone_fp32.tflite")
@@ -814,7 +1214,7 @@ class MiniCpmO:
     del mod
     gc.collect()
     return weights_utils.maybe_quantize(
-        out_path, export_config.quantization_recipe
+        out_path, self._submodel_quant_recipe(export_config)
     )
 
   def export_tts_decoder(
@@ -886,7 +1286,7 @@ class MiniCpmO:
     del mod
     gc.collect()
     return weights_utils.maybe_quantize(
-        out_path, export_config.quantization_recipe
+        out_path, self._submodel_quant_recipe(export_config)
     )
 
   def export_audio_vocoder(
@@ -1126,7 +1526,7 @@ class MiniCpmO:
     del mod
     gc.collect()
     return weights_utils.maybe_quantize(
-        out_path, export_config.quantization_recipe
+        out_path, self._submodel_quant_recipe(export_config)
     )
 
   def export(
@@ -1211,8 +1611,11 @@ class MiniCpmO:
     a_cfg = self._config.get("audio_config", {})
     tts_cfg = self._config.get("tts_config", {})
     generate_audio = _resolve_generate_audio(export_config)
+    patch_size = int(
+        self._config.get("patch_size", v_cfg.get("patch_size", 14))
+    )
 
-    minicpm_proto = any2any_model_type_pb2.MiniCpmO(
+    proto_kwargs: dict[str, Any] = dict(
         llm_hidden_size=int(self._config.get("hidden_size", 4096)),
         llm_vocab_size=int(self._config.get("vocab_size", 151748)),
         tts_hidden_size=int(tts_cfg.get("hidden_size", 768)),
@@ -1221,9 +1624,7 @@ class MiniCpmO:
         vision_scale_resolution=int(
             self._config.get("scale_resolution", v_cfg.get("image_size", 448))
         ),
-        vision_patch_size=int(
-            self._config.get("patch_size", v_cfg.get("patch_size", 14))
-        ),
+        vision_patch_size=patch_size,
         vision_max_slice_nums=int(self._config.get("max_slice_nums", 9)),
         num_image_queries=int(self._config.get("query_num", 64)),
         audio_pool_step=int(
@@ -1235,6 +1636,36 @@ class MiniCpmO:
         voice="default",
         language="en-US",
     )
+    extension_values: dict[str, int | bool] = {}
+    if self._is_5_5():
+      default_num_patches = 16 if export_config.use_random_weights else 1088
+      num_patches = int(
+          export_config.extra_kwargs.get(
+              "vision_num_patches", default_num_patches
+          )
+      )
+      if num_patches % 16 != 0:
+        num_patches = ((num_patches + 15) // 16) * 16
+      proto_kwargs["num_image_queries"] = num_patches // 16
+      proto_kwargs["tts_gpu_precision"] = "fp32"
+      extension_values["vision_size_divisor"] = patch_size * 4
+      extension_values["vision_use_superblock4x4"] = True
+      extension_values["tts_text_eos_token_id"] = int(
+          tts_cfg.get("text_eos_token_id", 248101)
+      )
+      extension_values["tts_audio_bos_token_id"] = int(
+          tts_cfg.get("audio_bos_token_id", 248100)
+      )
+      default_max_num_tokens = (
+          export_config.llm_metadata_max_num_tokens_override
+          or min(8192, int(export_config.cache_length))
+      )
+      if default_max_num_tokens > 0:
+        extension_values["max_num_tokens"] = int(default_max_num_tokens)
+
+    minicpm_proto = any2any_model_type_pb2.MiniCpmO(**proto_kwargs)
+    if extension_values:
+      _apply_minicpm_o_extension_fields(minicpm_proto, extension_values)
     return any2any_metadata_pb2.Any2AnyMetadata(
         input_sample_rate_hz=16000,
         output_sample_rate_hz=24000,
@@ -1243,3 +1674,56 @@ class MiniCpmO:
             minicpm_o=minicpm_proto
         ),
     )
+
+  def get_executor_metadata(
+      self, export_config: exportable_module_config.ExportableModuleConfig
+  ):
+    """Builds `ExecutorMetadata` for MiniCPM-o 5.5 hybrid GDN + attn layers."""
+    if not self._is_5_5() or executor_metadata_pb2 is None:
+      return None
+    llm_config = self._build_5_5_llm_config(export_config)
+    executor_metadata = executor_metadata_pb2.ExecutorMetadata()
+    llm_meta = executor_metadata.llm_executor_metadata
+    layer_types = getattr(llm_config, "layer_types", None) or [
+        "full_attention"
+    ] * int(llm_config.num_hidden_layers)
+    max_cache_length = export_config.cache_length
+    has_linear = False
+    for i, layer_type in enumerate(layer_types):
+      if i >= int(llm_config.num_hidden_layers):
+        break
+      if layer_type == "linear_attention":
+        has_linear = True
+        for name in (f"kv_cache_c_{i}", f"kv_cache_r_{i}"):
+          buf = llm_meta.state_buffers.add()
+          buf.prefill_input_name = name
+          buf.prefill_output_name = name
+          buf.decode_input_name = name
+          buf.decode_output_name = name
+          buf.policy = executor_metadata_pb2.StateBuffer.POLICY_DEFAULT
+          buf.type = executor_metadata_pb2.StateBuffer.TYPE_LINEAR_ATTENTION
+      elif layer_type == "full_attention":
+        for name, buf_type, seq_axis in (
+            (
+                f"kv_cache_k_{i}",
+                executor_metadata_pb2.StateBuffer.TYPE_GLOBAL_KEY_CACHE,
+                export_config.k_ts_idx,
+            ),
+            (
+                f"kv_cache_v_{i}",
+                executor_metadata_pb2.StateBuffer.TYPE_GLOBAL_VALUE_CACHE,
+                export_config.v_ts_idx,
+            ),
+        ):
+          buf = llm_meta.state_buffers.add()
+          buf.prefill_input_name = name
+          buf.prefill_output_name = name
+          buf.decode_input_name = name
+          buf.decode_output_name = name
+          buf.policy = executor_metadata_pb2.StateBuffer.POLICY_DEFAULT
+          buf.type = buf_type
+          if seq_axis is not None:
+            buf.sequence_axis = seq_axis
+          buf.maximum_sequence_length = max_cache_length
+    llm_meta.max_history_size = 0 if has_linear else max_cache_length
+    return executor_metadata

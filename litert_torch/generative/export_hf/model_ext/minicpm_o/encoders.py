@@ -288,6 +288,185 @@ class MiniCpmOVisionEncoderModule(nn.Module):
     return {"vision_embeds": torch.matmul(resampled, self.proj)}
 
 
+class MiniCpmO55VisionEncoderModule(nn.Module):
+  """SigLIP + ViTWindowAttentionMerger + DownsampleMLP for MiniCPM-o 5.5.
+
+  Expects patches in 4x4 superblock order (each 4x4 superblock holds four 2x2
+  windows `[TL, TR, BL, BR]`, padded to a multiple of 16, default 1088 = 68*16).
+  Because global self-attention is permutation-equivariant, running SigLIP
+  layers `0..insert_layer_id` on superblock-ordered tokens, then applying 2x2
+  window attention + 4x spatial merge MLP (`vit_merger`), then running layers
+  `insert_layer_id+1..end` + `post_layernorm`, then applying the 4x
+  `DownsampleMLP` (`resampler.mlp.0`) produces `[1, num_patches // 16,
+  llm_hidden_size]` whose leading `(tgt_h // 4) * (tgt_w // 4)` tokens match
+  the dynamic-shape 2D reference bit-for-bit up to FP32 rounding.
+
+  Inputs:
+    pixel_values: [1, 3, patch_size, patch_size * num_patches] float32 strip.
+    position_ids: [1, num_patches] int32 patch position IDs (-1 for padding;
+      valid entries carry either raw `vit_pos_id` or `resampler_id * 10000 +
+      vit_pos_id`).
+  Output:
+    vision_embeds: [1, num_patches // 16, llm_hidden_size] float32 embeddings.
+  """
+
+  def __init__(
+      self,
+      vision_hidden_size: int = 1152,
+      vision_intermediate_size: int = 4304,
+      vision_num_layers: int = 27,
+      vision_num_heads: int = 16,
+      patch_size: int = 14,
+      max_patches: int = 4900,
+      llm_hidden_size: int = 2048,
+      insert_layer_id: int = 6,
+      layer_norm_eps: float = 1e-6,
+  ):
+    super().__init__()
+    if vision_num_layers < 1:
+      raise ValueError(
+          f"vision_num_layers must be >= 1, got {vision_num_layers}."
+      )
+    self.patch_size = patch_size
+    self.vision_hidden_size = vision_hidden_size
+    self.vision_num_heads = vision_num_heads
+    self.head_dim = vision_hidden_size // vision_num_heads
+    self.llm_hidden_size = llm_hidden_size
+    self.insert_layer_id = min(max(0, insert_layer_id), vision_num_layers - 1)
+
+    self.patch_embedding = nn.Conv2d(
+        3,
+        vision_hidden_size,
+        kernel_size=(patch_size, patch_size),
+        stride=(patch_size, patch_size),
+        bias=True,
+    )
+    self.pos_embedding = _make_embedding(max_patches, vision_hidden_size)
+    self.blocks = nn.ModuleList([
+        MiniCpmOGeluTransformerBlock(
+            vision_hidden_size,
+            vision_num_heads,
+            vision_intermediate_size,
+            k_bias=True,
+            tanh_gelu=True,
+            layer_norm_eps=layer_norm_eps,
+        )
+        for _ in range(vision_num_layers)
+    ])
+    self.post_layernorm = nn.LayerNorm(vision_hidden_size, eps=layer_norm_eps)
+
+    # `vit_merger` (`ViTWindowAttentionMerger`): 2x2 window self-attention
+    # followed by 4x concat MLP (`gelu_pytorch_tanh`) + mean-pool residual.
+    hidden_4x = vision_hidden_size * 4
+    inter_4x = vision_intermediate_size * 4
+    self.merger_norm1 = nn.LayerNorm(vision_hidden_size, eps=layer_norm_eps)
+    self.merger_q_proj = _make_linear(
+        vision_hidden_size, vision_hidden_size, bias=True
+    )
+    self.merger_k_proj = _make_linear(
+        vision_hidden_size, vision_hidden_size, bias=True
+    )
+    self.merger_v_proj = _make_linear(
+        vision_hidden_size, vision_hidden_size, bias=True
+    )
+    self.merger_o_proj = _make_linear(
+        vision_hidden_size, vision_hidden_size, bias=True
+    )
+    self.merger_pre_norm = nn.LayerNorm(hidden_4x, eps=1e-6)
+    self.merger_linear_1 = _make_linear(hidden_4x, inter_4x, bias=True)
+    self.merger_linear_2 = _make_linear(inter_4x, vision_hidden_size, bias=True)
+
+    # `resampler.mlp.0` (`DownsampleMLP`): second 4x spatial merge with exact
+    # `nn.GELU()` (`approximate="none"`).
+    self.resampler_pre_norm = nn.LayerNorm(hidden_4x, eps=1e-6)
+    self.resampler_mlp_0 = _make_linear(hidden_4x, hidden_4x, bias=True)
+    self.resampler_mlp_2 = _make_linear(hidden_4x, llm_hidden_size, bias=True)
+
+  def _run_vit_merger(self, x: torch.Tensor) -> torch.Tensor:
+    """Applies 2x2 window self-attention and 4x spatial merge MLP."""
+    _, n, c = x.shape
+    num_win = n // 4
+    h = self.merger_norm1(x).reshape(num_win, 4, c)
+    q = (
+        self.merger_q_proj(h)
+        .reshape(num_win, 4, self.vision_num_heads, self.head_dim)
+        .permute(0, 2, 1, 3)
+    )
+    k = (
+        self.merger_k_proj(h)
+        .reshape(num_win, 4, self.vision_num_heads, self.head_dim)
+        .permute(0, 2, 3, 1)
+    )
+    v = (
+        self.merger_v_proj(h)
+        .reshape(num_win, 4, self.vision_num_heads, self.head_dim)
+        .permute(0, 2, 1, 3)
+    )
+    inv_sqrt_s = float(self.head_dim) ** -0.25
+    scores = torch.matmul(q * inv_sqrt_s, k * inv_sqrt_s)
+    probs = F.softmax(scores, dim=-1)
+    attn_out = torch.matmul(probs, v).permute(0, 2, 1, 3).reshape(1, n, c)
+    x = x + self.merger_o_proj(attn_out)
+
+    x_win = x.reshape(1, num_win, 4, c)
+    residual = x_win.mean(dim=2)
+    merged = x_win.reshape(1, num_win, 4 * c)
+    merged = self.merger_linear_2(
+        F.gelu(
+            self.merger_linear_1(self.merger_pre_norm(merged)),
+            approximate="tanh",
+        )
+    )
+    return merged + residual
+
+  def forward(
+      self, pixel_values: torch.Tensor, position_ids: torch.Tensor
+  ) -> dict[str, torch.Tensor]:
+    n = position_ids.shape[1]
+    if n % 16 != 0:
+      raise ValueError(
+          "MiniCpmO55VisionEncoderModule requires num_patches % 16 == 0, got"
+          f" {n}."
+      )
+    safe_ids = torch.clamp(position_ids, min=0)
+    vit_raw = (
+        safe_ids - torch.div(safe_ids, 10000, rounding_mode="trunc") * 10000
+    )
+    vit_pos_ids = torch.clamp(
+        vit_raw, min=0, max=self.pos_embedding.num_embeddings - 1
+    )
+
+    valid_mask = (
+        (position_ids >= 0).to(pixel_values.dtype).unsqueeze(1).unsqueeze(2)
+    )
+    attn_mask_full = (1.0 - valid_mask) * (-1e4)
+    # Valid slices always have `(tgt_h % 4 == 0, tgt_w % 4 == 0)` so every 2x2
+    # window is either all-valid or all-padding.
+    valid_mask_4x = valid_mask[:, :, :, 0::4]
+    attn_mask_4x = (1.0 - valid_mask_4x) * (-1e4)
+
+    patches = self.patch_embedding(pixel_values)
+    b, c, _, num_p = patches.shape
+    x = patches.reshape(b, c, num_p).permute(0, 2, 1)
+    x = x + self.pos_embedding(vit_pos_ids)
+
+    for idx, blk in enumerate(self.blocks):
+      mask = attn_mask_full if idx <= self.insert_layer_id else attn_mask_4x
+      x = blk(x, mask)
+      if idx == self.insert_layer_id:
+        x = self._run_vit_merger(x)
+
+    x = self.post_layernorm(x)
+    x = x.reshape(1, n // 16, 4 * c)
+    x = self.resampler_mlp_2(
+        F.gelu(
+            self.resampler_mlp_0(self.resampler_pre_norm(x)),
+            approximate="none",
+        )
+    )
+    return {"vision_embeds": x}
+
+
 class MiniCpmOAudioEncoderModule(nn.Module):
   """Whisper-medium audio encoder + audio projection + 5x temporal pooling.
 
@@ -431,7 +610,7 @@ class MiniCpmOTextEmbedderModule(nn.Module):
     self.embed_tokens = _make_embedding(vocab_size, llm_hidden_size)
 
   def forward(self, token_ids: torch.Tensor) -> dict[str, torch.Tensor]:
-    return {"token_embeds": self.embed_tokens(token_ids)}
+    return {"token_embeds": self.embed_tokens(token_ids).to(torch.float32)}
 
 
 SIGLIP_BLOCK_PARAM_MAP = {
@@ -531,6 +710,72 @@ def load_vision_encoder_weights(
   if strict:
     weights_utils.verify_all_parameters_populated(
         mod, populated, "vision_encoder"
+    )
+
+
+def load_minicpm_o_5_5_vision_encoder_weights(
+    mod: MiniCpmO55VisionEncoderModule,
+    state_dict: dict[str, torch.Tensor],
+    weight_map: dict[str, str],
+    strict: bool,
+) -> None:
+  """Loads SigLIP, `vit_merger`, and `resampler.mlp.0` weights into `mod`.
+
+  Args:
+    mod: Target `MiniCpmO55VisionEncoderModule`.
+    state_dict: In-memory checkpoint tensor dictionary.
+    weight_map: Mapping of checkpoint keys to safetensors shard paths.
+    strict: Whether missing or shape-mismatched tensors raise errors.
+  """
+  populated: set[int] = set()
+  weights_utils.copy_parameter_dict(
+      {
+          mod.patch_embedding.weight: "vpm.embeddings.patch_embedding.weight",
+          mod.patch_embedding.bias: "vpm.embeddings.patch_embedding.bias",
+          mod.pos_embedding.weight: "vpm.embeddings.position_embedding.weight",
+          mod.post_layernorm.weight: "vpm.post_layernorm.weight",
+          mod.post_layernorm.bias: "vpm.post_layernorm.bias",
+          mod.merger_norm1.weight: "vit_merger.layer_norm1.weight",
+          mod.merger_norm1.bias: "vit_merger.layer_norm1.bias",
+          mod.merger_q_proj.weight: "vit_merger.self_attn.q_proj.weight",
+          mod.merger_q_proj.bias: "vit_merger.self_attn.q_proj.bias",
+          mod.merger_k_proj.weight: "vit_merger.self_attn.k_proj.weight",
+          mod.merger_k_proj.bias: "vit_merger.self_attn.k_proj.bias",
+          mod.merger_v_proj.weight: "vit_merger.self_attn.v_proj.weight",
+          mod.merger_v_proj.bias: "vit_merger.self_attn.v_proj.bias",
+          mod.merger_o_proj.weight: "vit_merger.self_attn.out_proj.weight",
+          mod.merger_o_proj.bias: "vit_merger.self_attn.out_proj.bias",
+          mod.merger_pre_norm.weight: "vit_merger.pre_norm.weight",
+          mod.merger_pre_norm.bias: "vit_merger.pre_norm.bias",
+          mod.merger_linear_1.weight: "vit_merger.linear_1.weight",
+          mod.merger_linear_1.bias: "vit_merger.linear_1.bias",
+          mod.merger_linear_2.weight: "vit_merger.linear_2.weight",
+          mod.merger_linear_2.bias: "vit_merger.linear_2.bias",
+          mod.resampler_pre_norm.weight: "resampler.mlp.0.pre_norm.weight",
+          mod.resampler_pre_norm.bias: "resampler.mlp.0.pre_norm.bias",
+          mod.resampler_mlp_0.weight: "resampler.mlp.0.mlp.0.weight",
+          mod.resampler_mlp_0.bias: "resampler.mlp.0.mlp.0.bias",
+          mod.resampler_mlp_2.weight: "resampler.mlp.0.mlp.2.weight",
+          mod.resampler_mlp_2.bias: "resampler.mlp.0.mlp.2.bias",
+      },
+      state_dict,
+      weight_map,
+      strict=strict,
+      populated=populated,
+  )
+  for idx, blk in enumerate(mod.blocks):
+    weights_utils.copy_module_parameters(
+        blk,
+        state_dict,
+        weight_map,
+        f"vpm.encoder.layers.{idx}",
+        param_map=SIGLIP_BLOCK_PARAM_MAP,
+        strict=strict,
+        populated=populated,
+    )
+  if strict:
+    weights_utils.verify_all_parameters_populated(
+        mod, populated, "vision_encoder_5_5"
     )
 
 

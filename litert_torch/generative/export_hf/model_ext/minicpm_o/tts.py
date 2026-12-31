@@ -414,11 +414,16 @@ def load_tts_projector_weights(
           f"audio_bos_token_id={audio_bos_id} out of range"
           f" [0, {num_text_tokens})."
       )
-    with torch.no_grad():
-      if 0 <= text_eos_id < num_text_tokens and 151672 < num_text_tokens:
-        mod.emb_text.weight[151672].copy_(mod.emb_text.weight[text_eos_id])
-      if 0 <= audio_bos_id < num_text_tokens and 151676 < num_text_tokens:
-        mod.emb_text.weight[151676].copy_(mod.emb_text.weight[audio_bos_id])
+    # Legacy MiniCPM-o 4.5 bundles alias `text_eos_id` / `audio_bos_id` onto
+    # fixed Qwen3 control token slots 151672 / 151676; skip this for larger
+    # vocabularies (e.g. MiniCPM-o 5.5 `num_text_tokens=248144`) where those
+    # indices are real BPE tokens and runtime reads the IDs from metadata.
+    if num_text_tokens <= 200000:
+      with torch.no_grad():
+        if 0 <= text_eos_id < num_text_tokens and 151672 < num_text_tokens:
+          mod.emb_text.weight[151672].copy_(mod.emb_text.weight[text_eos_id])
+        if 0 <= audio_bos_id < num_text_tokens and 151676 < num_text_tokens:
+          mod.emb_text.weight[151676].copy_(mod.emb_text.weight[audio_bos_id])
 
   weights_utils.copy_parameter_dict(
       {
