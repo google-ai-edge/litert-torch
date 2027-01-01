@@ -125,14 +125,44 @@ class LiteRTSplitCacheExportableModuleForDecoderOnlyLM(
 
   def post_process_kv_cache(self, output_cache):
     assert isinstance(output_cache, kv_cache_lib.LiteRTLMSplitCache)
-    k_slices = []
-    v_slices = []
-    for layer in output_cache.layers:
-      k_slices.append(layer.keys[1])  # pyrefly: ignore[missing-attribute]
-      v_slices.append(layer.values[1])  # pyrefly: ignore[missing-attribute]
-    assert all(x is not None for x in k_slices)
-    assert all(x is not None for x in v_slices)
-    return {'kv_slice_k': k_slices, 'kv_slice_v': v_slices}
+    # Keyed by the real decoder layer index (matching `_flatten_kvc_t`'s
+    # `f"{i}"`-style naming for kv_cache_* inputs) rather than a plain list,
+    # so the exported output tensor names (e.g. kv_slice_k_{i}_output) use
+    # the real layer id instead of a position-in-list counter that only
+    # covers the subset of layers handled by each branch below.
+    k_slices = {}
+    v_slices = {}
+    c_slices = {}
+    r_slices = {}
+    for i, layer in enumerate(output_cache.layers):
+      # Linear-attention layers (e.g. Qwen3.5's GatedDeltaNet) keep
+      # `conv_states`/`recurrent_states` instead of `keys`/`values`. They're
+      # still `isinstance`-compatible with a dummy `(1, 1, 1, 1)` `keys`
+      # placeholder for interface compatibility, so check the concrete type,
+      # not `hasattr`. `conv_states`/`recurrent_states` already hold the full
+      # updated state (a whole-state replace, not an incremental slice like
+      # keys/values), so they can be externalized as-is for the cache update.
+      if isinstance(layer, base_cache_lib.LiteRTLMConvCacheLayer):
+        c_slices[str(i)] = layer.conv_states
+        if layer.recurrent_states is not None:
+          r_slices[str(i)] = layer.recurrent_states
+        continue
+      k_slices[str(i)] = layer.keys[1]  # pyrefly: ignore[missing-attribute]
+      v_slices[str(i)] = layer.values[1]  # pyrefly: ignore[missing-attribute]
+    assert all(x is not None for x in k_slices.values())
+    assert all(x is not None for x in v_slices.values())
+    assert all(x is not None for x in c_slices.values())
+    assert all(x is not None for x in r_slices.values())
+    # Only non-empty groups: `flat_dict_names` still names an empty dict, so an
+    # empty group would shift every later output name (e.g. `logits` would be
+    # exported as `kv_slice_c` for a model without linear-attention layers).
+    groups = {
+        'kv_slice_k': k_slices,
+        'kv_slice_v': v_slices,
+        'kv_slice_c': c_slices,
+        'kv_slice_r': r_slices,
+    }
+    return {name: slices for name, slices in groups.items() if slices}
 
   def _get_input(self, batch_size, input_length, cache_length):
 
@@ -429,8 +459,22 @@ class CacheUpdate(torch.nn.Module):
     kv_cache.set_cache_runtime_args(cache_kwargs)
 
     for i in range(num_layers):
-      # TODO(weiyiw): Fix for linear attention layers.
-      assert hasattr(kv_slice.layers[i], 'keys')
+      # Linear-attention layers (e.g. Qwen3.5's GatedDeltaNet) keep their own
+      # `conv_states`/`recurrent_states`, not `keys`/`values`. They're still
+      # `isinstance`-compatible with a dummy `(1, 1, 1, 1)` `keys` placeholder
+      # for interface compatibility, so check the concrete type, not
+      # `hasattr`. The main graph computes a full-state replacement (not an
+      # incremental new-token chunk), so copy it into the persistent cache
+      # directly rather than through `update_conv_state`'s incremental-append
+      # logic, which assumes its input is only the newly-seen tokens.
+      slice_layer = kv_slice.layers[i]
+      if isinstance(slice_layer, base_cache_lib.LiteRTLMConvCacheLayer):
+        cache_layer = kv_cache.layers[i]
+        assert isinstance(cache_layer, base_cache_lib.LiteRTLMConvCacheLayer)
+        cache_layer.conv_states.copy_(slice_layer.conv_states)
+        if slice_layer.recurrent_states is not None:
+          cache_layer.update_recurrent_state(slice_layer.recurrent_states)
+        continue
       assert hasattr(kv_slice.layers[i], 'values')
       k_slice = kv_slice.layers[i].keys  # pyrefly: ignore[missing-attribute]
       v_slice = kv_slice.layers[i].values  # pyrefly: ignore[missing-attribute]
