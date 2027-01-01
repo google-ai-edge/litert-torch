@@ -255,7 +255,15 @@ def transposed_attention(
       softcap=softcap,
   )
   # b, kg, t, h
-  sdpa_out = sdpa_out.reshape(b, -1, seq_len, h).permute(0, 2, 1, 3)
+  if isinstance(seq_len, int):
+    sdpa_out = sdpa_out.reshape(b, -1, seq_len, h)
+  else:
+    # With a symbolic `t`, split (gt) before merging (kg): a single reshape
+    # merges `t` into (bk)(gt) and splits it again, which PyTorch 2.13 export
+    # cannot prove to be a no-op.
+    sdpa_out = sdpa_out.reshape(b * num_query_groups, g, seq_len, h)
+    sdpa_out = sdpa_out.reshape(b, n, seq_len, h)
+  sdpa_out = sdpa_out.permute(0, 2, 1, 3)
   return sdpa_out, None
 
 
