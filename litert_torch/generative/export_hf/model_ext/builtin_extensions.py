@@ -53,6 +53,7 @@ from litert_torch.generative.export_hf.model_ext.qwen4 import extension as qwen4
 from litert_torch.generative.export_hf.model_ext.qwen_omni import extension as qwen_omni_ext
 from litert_torch.generative.export_hf.model_ext.whisper import extension as whisper_ext
 from litert_torch.generative.export_hf.model_ext.zamba2 import extension as zamba2_ext
+from litert_torch.generative.export_hf.model_ext.marian import extension as marian_ext
 
 BonsaiFlux2Extension = bonsai_flux2_ext.BonsaiFlux2Extension
 FalconH1Extension = falcon_h1_ext.FalconH1Extension
@@ -84,3 +85,4 @@ Qwen4ExpExtension = qwen4_ext.Qwen4ExpExtension
 QwenOmniExtension = qwen_omni_ext.QwenOmniExtension
 WhisperExtension = whisper_ext.WhisperExtension
 Zamba2Extension = zamba2_ext.Zamba2Extension
+MarianExtension = marian_ext.MarianExtension

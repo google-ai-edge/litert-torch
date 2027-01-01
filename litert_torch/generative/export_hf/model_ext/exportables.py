@@ -28,6 +28,8 @@ from typing import Any
 
 from litert_torch.generative.export_hf.core import exportable_module
 from litert_torch.generative.export_hf.core.speech import exportables as speech_exportables
+from litert_torch.generative.export_hf.core.text2text import exportables as text2text_exportables
+
 # Registers built-in extensions.
 from litert_torch.generative.export_hf.model_ext import builtin_extensions as _
 from litert_torch.generative.export_hf.model_ext import extension as extension_lib
@@ -117,6 +119,35 @@ def get_audio_exportables(
     if ext_exportables is not None:
       return tuple(ext_exportables)
   raise ValueError(f'Unsupported model type: {model_config.model_type}')
+
+
+def get_seq2seq_exportables(
+    model_config: transformers.PretrainedConfig,
+    export_config: exportable_module.ExportableModuleConfig | None = None,
+):
+  """Returns seq2seq exportable module classes, defaulting to encode + decode.
+
+  Delegates to `ModelExtension.get_seq2seq_exportables` and falls back to
+  `(LiteRTExportableModuleForSeq2SeqEncode,
+  LiteRTExportableModuleForSeq2SeqDecode)` when no custom seq2seq exportables
+  are specified.
+
+  Args:
+    model_config: Loaded `PretrainedConfig` for the seq2seq checkpoint.
+    export_config: Optional `ExportableModuleConfig`.
+
+  Returns:
+    Tuple of seq2seq `ExportableModule` subclasses to export.
+  """
+  ext = extension_lib.resolve_model_extension(model_config, export_config)
+  if ext is not None:
+    ext_exportables = ext.get_seq2seq_exportables(model_config, export_config)
+    if ext_exportables is not None:
+      return tuple(ext_exportables)
+  return (
+      text2text_exportables.LiteRTExportableModuleForSeq2SeqEncode,
+      text2text_exportables.LiteRTExportableModuleForSeq2SeqDecode,
+  )
 
 
 def get_additional_exportables(
@@ -335,3 +366,30 @@ def get_any2any_model_cls(
     if cls is not None:
       return cls
   raise ValueError(f'Unsupported Any2Any model type: {model_type}')
+
+
+def get_seq2seq_model_cls(
+    model_type: str,
+    export_config: exportable_module.ExportableModuleConfig | None = None,
+):
+  """Returns the seq2seq model wrapper class registered for `model_type`.
+
+  See `model_ext/marian/extension.py` for a built-in example.
+
+  Args:
+    model_type: Seq2seq `model_type` string from `PretrainedConfig`.
+    export_config: Optional `ExportableModuleConfig`.
+
+  Returns:
+    The seq2seq model wrapper class for `model_type`.
+
+  Raises:
+    ValueError: If no extension provides a seq2seq model class for
+      `model_type`.
+  """
+  ext = extension_lib.resolve_model_extension(model_type, export_config)
+  if ext is not None:
+    cls = ext.get_seq2seq_model_cls(model_type)
+    if cls is not None:
+      return cls
+  raise ValueError(f'Unsupported Seq2Seq model type: {model_type}')
