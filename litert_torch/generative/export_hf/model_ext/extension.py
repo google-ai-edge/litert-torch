@@ -412,6 +412,44 @@ class ModelExtension:
     del model_config, export_config
     return None
 
+  def get_seq2seq_exportables(self, model_config, export_config):
+    """Selects exportable module classes for `seq2seq` export.
+
+    Invoked during seq2seq export to determine which subgraphs to trace. When
+    `None` is returned, `model_ext/exportables.py` falls back to the standard
+    encoder-decoder pair `(LiteRTExportableModuleForSeq2SeqEncode,
+    LiteRTExportableModuleForSeq2SeqDecode)` in
+    `core/text2text/exportables.py`. Override this for models needing custom
+    signatures, e.g. encoder-only or multi-decoder variants.
+
+    Args:
+      model_config: Loaded `PretrainedConfig` for the seq2seq model.
+      export_config: Optional `ExportableModuleConfig` for the export run.
+
+    Returns:
+      Tuple of seq2seq `ExportableModule` subclasses, or `None` to use the
+      default seq2seq encode + decode exportables.
+    """
+    del model_config, export_config
+    return None
+
+  def get_seq2seq_model_cls(self, model_type: str) -> Any | None:
+    """Returns the seq2seq model wrapper class for `seq2seq` export.
+
+    Invoked during `load_model` when `task='seq2seq'`. See
+    `model_ext/marian/extension.py` for a built-in example.
+
+    Args:
+      model_type: Resolved `model_type` string of the seq2seq checkpoint.
+
+    Returns:
+      A seq2seq model wrapper class (subclass of
+      `core.text2text.seq2seq_model.Seq2SeqModel`), or `None` if unsupported
+      by this extension.
+    """
+    del model_type
+    return None
+
   def postprocess_prefill_decode_model(
       self,
       model_path: str,

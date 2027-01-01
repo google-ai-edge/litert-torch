@@ -751,6 +751,19 @@ def load_model(
         tokenizer=tokenizer,  # pyrefly: ignore[bad-argument-type]
     )
 
+  if task == ExportTask.SEQ2SEQ:
+    model_cls = model_ext_exportables.get_seq2seq_model_cls(
+        config.model_type, export_config
+    )
+    model = model_cls(model_path, export_config=export_config)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(model_path)
+    return SourceModelArtifacts(
+        model=model,
+        model_config=config,
+        text_model_config=getattr(config, 'text_config', config),
+        tokenizer=tokenizer,
+    )
+
   config._attn_implementation = 'lrt_transposed_attention'  # pylint: disable=protected-access
 
   if export_config.moe_exports_implementation:
@@ -1737,6 +1750,90 @@ def export_any2any_models(
   return dataclasses.replace(
       exported_model_artifacts,
       additional_model_paths=artifacts,
+  )
+
+
+@progress.task('Export seq2seq models')
+def export_seq2seq_models(
+    source_model_artifacts: SourceModelArtifacts,
+    export_config: exportable_module.ExportableModuleConfig,
+    exported_model_artifacts: ExportedModelArtifacts,
+):
+  """Exports seq2seq (encoder-decoder) models."""
+  seq2seq_model = source_model_artifacts.model
+  model_config = source_model_artifacts.model_config
+  quantization_recipe = export_config.quantization_recipe
+  work_dir = export_config.work_dir
+
+  exportables = model_ext_exportables.get_seq2seq_exportables(
+      model_config, export_config
+  )
+  encode_module_cls = exportables[0]
+  decode_module_cls = exportables[1] if len(exportables) > 1 else None
+
+  converter = converter_utils.Converter()
+
+  with (
+      model_ext_patches.get_patch_context(
+          model_config.model_type, export_config
+      ),
+      model_ext_patches.patch_model(
+          seq2seq_model,
+          model_config.model_type,
+          export_config,
+      ),
+  ):
+    for seq_len in export_config.prefill_lengths:
+      suffix = f'_{seq_len}' if len(export_config.prefill_lengths) > 1 else ''
+
+      encode_module = encode_module_cls(
+          seq2seq_model, export_config, seq_len=seq_len
+      )
+
+      ((encoder_name, (encoder_inputs, _)),) = encode_module.get_sample_inputs(
+          model_config
+      ).items()
+
+      converter.add_signature(
+          f'{encoder_name}{suffix}',
+          encode_module.eval(),
+          sample_kwargs=encoder_inputs,
+      )
+
+      if decode_module_cls is not None:
+        with torch.no_grad():
+          encoder_output = encode_module(**encoder_inputs)['last_hidden_state']
+        decode_module = decode_module_cls(
+            seq2seq_model, export_config, encoder_output=encoder_output
+        )
+        for decoder_name, (sample_inputs, _) in decode_module.get_sample_inputs(
+            model_config
+        ).items():
+          converter.add_signature(
+              f'{decoder_name}{suffix}',
+              decode_module.eval(),
+              sample_kwargs=sample_inputs,
+          )
+
+    with patch_builtin_tuple_for_export():
+      lrt_model = converter.convert(
+          lightweight_conversion=export_config.experimental_lightweight_conversion,
+          strict_export=False,
+      )
+
+  lrt_model = mu_pass_lib.update_model(lrt_model)
+  model_path = os.path.join(work_dir, 'seq2seq_model.tflite')
+  lrt_model.export(model_path)
+  del lrt_model, converter
+  gc.collect()
+  model_path = _quantize_and_cleanup(
+      model_path,
+      quantization_recipe,
+      keep_temporary_files=export_config.keep_temporary_files,
+  )
+  return dataclasses.replace(
+      exported_model_artifacts,
+      prefill_decode_model_path=model_path,
   )
 
 

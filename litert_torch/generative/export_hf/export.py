@@ -610,6 +610,8 @@ def _build_export_tasks(
     export_tasks.append(export_lib.export_tokenizer)
     if export_config.bundle_litert_lm:
       export_tasks.append(litert_lm_builder.package_model)
+  elif task == ExportTask.SEQ2SEQ:
+    export_tasks.append(export_lib.export_seq2seq_models)
   else:
     # Submodule exports must run before prefill/decode: with Converter V2 and
     # `delete_in_memory_params`, prefill/decode frees the model's parameters.
@@ -763,6 +765,7 @@ def export(
     prefill_lengths: list[int] | None = None,
     cache_length: int | None = None,
     cache_lengths: list[int] | None = None,
+    max_output_len: int | None = None, # seq2seq only
     quantization_recipe: str | None = _UNSET,
     enable_dynamic_shape: bool | None = None,
     enable_gpu_dynamic_prefill: bool | None = None,
@@ -885,6 +888,8 @@ def export(
       processes the outer product of prefill_lengths and cache_lengths, creating
       prefill/decode signatures for each combination (e.g.,
       `prefill_{prefill_length}_cache_{cache_length}`).
+    max_output_len: The length of the decoder output in the seq2seq decoder.
+      Only used for task='seq2seq'.
     quantization_recipe: The quantization recipes to use, separated by comma.
       For int4 weights, use the blockwise `dynamic_wi4b32_afp32`; the
       channelwise `dynamic_wi4_afp32` can severely degrade small LLMs.

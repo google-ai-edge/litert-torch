@@ -35,6 +35,7 @@ class ExportTask(str, enum.Enum):
   TEXT_TO_SPEECH = "text_to_speech"
   TEXT_TO_IMAGE = "text_to_image"
   ANY_TO_ANY = "any_to_any"
+  SEQ2SEQ = "seq2seq"
 
 
 # Keys that are legitimately passed through to model-specific code via
@@ -146,6 +147,7 @@ class ExportableModuleConfig:
   keep_temporary_files: bool = False
   trust_remote_code: bool = False
   prefill_lengths: list[int] = dataclasses.field(default_factory=lambda: [128])
+  max_output_len: int = 128
   cache_length: int = 4096
   cache_lengths: list[int] | None = None
   sliding_window_ring_buffer_size: int | None = None
@@ -552,6 +554,13 @@ class ExportableModuleConfig:
         self.externalize_embedder = True
         self.single_token_embedder = True
         self.externalize_rope = False
+      case ExportTask.SEQ2SEQ:
+        self.export_vision_encoder = False
+        self.export_audio_encoder = False
+        self.split_cache = False
+        self.externalize_embedder = False
+        self.externalize_rope = False
+        self.bundle_litert_lm = False
       case _:
         self.export_vision_encoder = False
         self.export_audio_encoder = False
