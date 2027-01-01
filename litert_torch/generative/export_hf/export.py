@@ -34,6 +34,7 @@ from litert_torch.generative.export_hf.core import export_lib
 from litert_torch.generative.export_hf.core import exportable_module
 from litert_torch.generative.export_hf.core import exportable_module_config
 from litert_torch.generative.export_hf.core import litert_lm_builder
+from litert_torch.generative.export_hf.core import prefill_logits as prefill_logits_pass
 from litert_torch.generative.export_hf.experimental.npu_export.configs import vendor_configs
 from litert_torch.generative.export_hf.model_ext import builtin_extensions as _
 from litert_torch.generative.export_hf.model_ext import extension as model_ext_extension
@@ -916,11 +917,11 @@ def export(
       in one op). Requires `apply_gpu_composites` and
       `sliding_window_ring_buffer_size`.
     prefill_logits: Whether the prefill signature returns logits for the final
-      position. Defaults to on only when multi-output composites
-      (`use_qkv_norm_rope_composite` or `use_short_conv_composite`) are enabled,
-      which require a live consumer for output `pos=0` in the final layer.
-      Exports using `apply_gpu_composites` or `use_sdpa_composite` (including
-      YNNPACK/CPU exports) leave prefill logits off by default.
+      position. By default, multi-output composites keep logits live during
+      conversion. The exporter can remove these implicit logits from the final
+      model if their producers are pure and the remaining packed projections
+      have certified channel windows. Explicit values keep the selected
+      module's normal output behavior.
     externalize_embedder: Whether to externalize the embedder.
     single_token_embedder: Whether to use a single token embedder.
     k_ts_idx: The index of time step dimension in the key tensor.
@@ -1137,6 +1138,11 @@ def export(
         **config_args,
     )
 
+    # Record the conversion guard before extensions can replace the config.
+    prune_prefill = (
+        config_args.get('prefill_logits') is None
+        and export_config.prefill_logits
+    )
     export_config.print_summary()
 
     export_utils.validate_pipeline_config(export_config)
@@ -1189,6 +1195,23 @@ def export(
       else:
         exported_model_artifacts.litert_lm_model_path = compiled_litertlm
       export_config.keep_temporary_files = orig_keep_temp
+
+    # Packaging can externalize weights, and calibration can quantize again.
+    # Inspect the deliverable after both. Compiled artifacts have an opaque ABI.
+    if (
+        prune_prefill
+        and export_config.prefill_logits
+        and not export_config.aot_backend
+        and export_lib.export_text_prefill_decode_model
+        in _build_export_tasks(export_config)[0]
+    ):
+      path = (
+          exported_model_artifacts.litert_lm_model_path
+          if export_config.bundle_litert_lm
+          else exported_model_artifacts.prefill_decode_model_path
+      )
+      if path:
+        prefill_logits_pass.remove_from_model(path)
 
     keep_temp = export_config.keep_temporary_files
     if not export_config.bundle_litert_lm:
