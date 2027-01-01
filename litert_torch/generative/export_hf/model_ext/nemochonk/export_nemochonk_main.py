@@ -1,0 +1,919 @@
+# Copyright 2026 The LiteRT Torch Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+r"""Exports a NemoChonk checkpoint to a `.litertlm` bundle.
+
+The checkpoint directory holds `params.json`, `tekken.json` and safetensors
+shards in the upstream layout. The export runs in stages:
+
+A. Stage an HF-style view (`config.json`, converted `tokenizer.json`).
+B. Preflight: check, from the safetensors headers only, that every tensor the
+   selected blocks need exists with the expected shape and dtype.
+C. Trace and convert the prefill/decode graph through `export_hf` (weights are
+   streamed from the checkpoint one tensor at a time).
+D. Attach the routed expert bank: the packed MXFP4 experts are copied from the
+   checkpoint, one expert at a time, into the weights section of the bundle as
+   4 KiB-aligned records, and the `moe` ops are bound to them.
+E. Verify the bundle and write `export_report.json`.
+
+Example:
+
+  export_nemochonk_main --input_dir=/path/to/checkpoint \
+    --output_dir=/path/to/output --max_blocks=4
+"""
+
+from collections.abc import Callable, Mapping, Sequence
+import json
+import os
+import resource
+import shutil
+import tomllib
+from typing import Any
+
+from absl import app
+from absl import flags
+import flatbuffers
+from litert_torch.generative.export_hf import export as export_pkg
+from litert_torch.generative.export_hf.model_ext.nemochonk import config as config_lib
+from litert_torch.generative.export_hf.model_ext.nemochonk import extension as extension_lib
+from litert_torch.generative.export_hf.model_ext.nemochonk import modeling_nemochonk
+from litert_torch.generative.export_hf.model_ext.nemochonk import patch
+from litert_torch.generative.export_hf.model_ext.nemochonk import tekken_tokenizer
+from litert_torch.generative.export_hf.model_ext.nemochonk import verify_nemochonk_export as verify
+import numpy as np
+import torch
+
+import litert_lm_builder as litertlm_builder
+from tensorflow.lite.python import schema_py_generated as schema  # pylint: disable=g-direct-tensorflow-import
+
+_INPUT_DIR = flags.DEFINE_string(
+    "input_dir",
+    None,
+    "Checkpoint directory (params.json, tekken.json, shards).",
+)
+_OUTPUT_DIR = flags.DEFINE_string(
+    "output_dir", None, "Directory for model.litertlm and export_report.json."
+)
+_WORK_DIR = flags.DEFINE_string(
+    "work_dir", None, "Scratch directory. Defaults to <output_dir>/work."
+)
+_MAX_BLOCKS = flags.DEFINE_integer(
+    "max_blocks", None, "Export only the first N fused blocks."
+)
+_BLOCK_INDICES = flags.DEFINE_string(
+    "block_indices",
+    None,
+    "Comma-separated fused-block ids to export (strictly increasing).",
+)
+_EXPERT_FORMAT = flags.DEFINE_enum(
+    "expert_format",
+    extension_lib.EXPERT_FORMAT_MXFP4,
+    [extension_lib.EXPERT_FORMAT_MXFP4],
+    "Format of the routed experts in the bundle.",
+)
+_EXTERNALIZE_EXPERTS = flags.DEFINE_bool(
+    "externalize_experts",
+    True,
+    "Store the routed experts as an external record bank in the weights"
+    " section instead of in-graph constants.",
+)
+_MOE_IMPLEMENTATION = flags.DEFINE_enum(
+    "moe_implementation",
+    extension_lib.MOE_IMPLEMENTATION_CUSTOM_OP,
+    [
+        extension_lib.MOE_IMPLEMENTATION_CUSTOM_OP,
+        extension_lib.MOE_IMPLEMENTATION_DECOMPOSED,
+    ],
+    "custom_op: routed experts are the `moe` custom op. decomposed: an exact"
+    " dense decomposition with standard ops (CPU-runnable, small models only).",
+)
+_QUANTIZATION_RECIPE = flags.DEFINE_string(
+    "quantization_recipe",
+    None,
+    "Post-conversion quantization recipe for the dense weights.",
+)
+_PREFILL_LENGTHS = flags.DEFINE_list(
+    "prefill_lengths", ["128"], "Prefill signature lengths."
+)
+_CACHE_LENGTH = flags.DEFINE_integer(
+    "cache_length", 4096, "Number of positions the DSA caches hold."
+)
+_MAX_NUM_TOKENS = flags.DEFINE_integer(
+    "max_num_tokens", None, "max_num_tokens of the bundle's LLM metadata."
+)
+_LLM_METADATA_PBTEXT = flags.DEFINE_string(
+    "llm_metadata_pbtext",
+    None,
+    "LlmMetadata text proto to package. Without it the metadata is built from"
+    " the tokenizer, with an empty prompt template.",
+)
+_DRY_RUN = flags.DEFINE_bool(
+    "dry_run",
+    False,
+    "Print the export plan and the preflight report as JSON and exit, without"
+    " reading tensor data.",
+)
+_VERIFY = flags.DEFINE_bool("verify", True, "Verify the exported bundle.")
+_KEEP_WORK_DIR = flags.DEFINE_bool(
+    "keep_work_dir", False, "Keep the scratch directory."
+)
+
+LITERTLM_NAME = "model.litertlm"
+REPORT_NAME = "export_report.json"
+_PREFILL_DECODE_SUFFIX = "prefill_decode"
+_SECTION_MODEL = "TFLiteModel"
+_SECTION_WEIGHTS = "TFLiteWeights"
+_MAX_INLINE_BYTES = 1 << 30
+_COPY_CHUNK = 1 << 20
+
+_SAFETENSORS_DTYPES = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "I16": torch.int16,
+    "I32": torch.int32,
+    "I64": torch.int64,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+}
+
+RecordSource = Callable[[int, int], bytes]
+
+
+def _peak_rss_bytes() -> int:
+  return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+
+
+def _moe_blocks(cfg: config_lib.NemoChonkConfig) -> list[config_lib.BlockSpec]:
+  return [block for block in cfg.blocks if block.has_moe]
+
+
+# ------------------------------------------------------------------------------
+# A. HF-style view.
+# ------------------------------------------------------------------------------
+
+
+def stage_hf_view(input_dir: str, work_dir: str) -> str:
+  """Writes the directory the export pipeline loads config and tokenizer from.
+
+  Args:
+    input_dir: Checkpoint directory with `params.json` and `tekken.json`.
+    work_dir: Scratch directory; the view is `<work_dir>/hf_view`.
+
+  Returns:
+    The view directory, holding `config.json` (the `params.json` fields plus
+    `model_type` and the special token ids), `tokenizer.json` and
+    `tokenizer_config.json`.
+  """
+  view = os.path.join(work_dir, "hf_view")
+  os.makedirs(view, exist_ok=True)
+  with open(os.path.join(input_dir, extension_lib.PARAMS_FILE), "r") as f:
+    params = json.load(f)
+  with open(os.path.join(input_dir, "tekken.json"), "rb") as f:
+    tekken = json.load(f)
+  staged = {"model_type": config_lib.MODEL_TYPE, **params}
+  if "quantization" in staged:
+    staged["mistral_quantization"] = staged.pop("quantization")
+  staged.update(tekken_tokenizer.special_token_ids(tekken))
+  with open(os.path.join(view, extension_lib.CONFIG_FILE), "w") as f:
+    json.dump(staged, f, indent=2)
+  with open(os.path.join(view, "tokenizer.json"), "w", encoding="utf-8") as f:
+    json.dump(
+        tekken_tokenizer.convert_tekken_dict_to_hf(tekken),
+        f,
+        ensure_ascii=False,
+    )
+  with open(os.path.join(view, "tokenizer_config.json"), "w") as f:
+    json.dump(tekken_tokenizer.build_tokenizer_config(tekken), f, indent=2)
+  return view
+
+
+# ------------------------------------------------------------------------------
+# B. Preflight.
+# ------------------------------------------------------------------------------
+
+
+def _expert_tensor_shapes(
+    cfg: config_lib.NemoChonkConfig,
+) -> dict[str, tuple[int, int]]:
+  """Shapes of the four packed tensors of one expert, by key suffix."""
+  hidden, latent = cfg.moe_hidden_dim, cfg.moe_latent_dim
+  block = patch.MXFP4_BLOCK
+  return {
+      "w1.weight": (hidden, latent // 2),
+      "w1.weight_scale": (hidden, latent // block),
+      "w2.weight": (latent, hidden // 2),
+      "w2.weight_scale": (latent, hidden // block),
+  }
+
+
+def preflight(
+    input_dir: str, cfg: config_lib.NemoChonkConfig
+) -> dict[str, Any]:
+  """Checks the checkpoint against the model, from the shard headers only.
+
+  Every parameter of the model built from `cfg` must resolve to checkpoint
+  tensors of the right shape, and every routed expert must have its four
+  packed tensors (or float matrices) with exact shapes. The record bank of
+  `lut_records` storage copies the packed bytes, so it takes no float matrix.
+
+  Args:
+    input_dir: Directory with the safetensors shards.
+    cfg: The (possibly truncated) model config.
+
+  Returns:
+    A JSON-serializable report. `problems` is empty if the checkpoint fits.
+  """
+  index = extension_lib.read_safetensors_index(input_dir)
+  used: set[str] = set()
+  problems: list[str] = []
+
+  def try_load(key: str) -> torch.Tensor | None:
+    entry = index.get(key)
+    if entry is None:
+      return None
+    used.add(key)
+    dtype = _SAFETENSORS_DTYPES.get(entry.dtype, torch.float32)
+    return torch.empty(entry.shape, dtype=dtype, device="meta")
+
+  # Parameters created under the meta device carry shapes but no storage.
+  with torch.device("meta"):
+    model = modeling_nemochonk.NemoChonkForCausalLM(cfg)
+  dense_bytes = 0
+  num_parameters = 0
+  for name, param in model.named_parameters():
+    if name.endswith(("moe.experts.up", "moe.experts.down")):
+      continue  # Checked per expert below.
+    num_parameters += 1
+    try:
+      value = extension_lib.resolve_float_tensor(name, try_load, cfg)
+    except ValueError as error:
+      problems.append(str(error))
+      continue
+    if value is None:
+      problems.append(f"No checkpoint mapping for parameter '{name}'.")
+    elif tuple(value.shape) != tuple(param.shape):
+      problems.append(
+          f"Parameter '{name}' resolves to shape {tuple(value.shape)}, expected"
+          f" {tuple(param.shape)}."
+      )
+    else:
+      dense_bytes += param.numel() * 4
+
+  moe_blocks = _moe_blocks(cfg)
+  expert_bytes = 0
+  if moe_blocks:
+    packed_shapes = _expert_tensor_shapes(cfg)
+    float_shapes = {
+        "w1.weight": (cfg.moe_hidden_dim, cfg.moe_latent_dim),
+        "w2.weight": (cfg.moe_latent_dim, cfg.moe_hidden_dim),
+    }
+    for block in moe_blocks:
+      for expert in range(cfg.moe_num_experts):
+        prefix = f"layers.{block.ffn_layer}.experts.{expert}"
+        for suffix, shape in packed_shapes.items():
+          key = f"{prefix}.{suffix}"
+          entry = index.get(key)
+          if entry is None:
+            if suffix.endswith("_scale"):
+              weight = index.get(key[: -len("_scale")])
+              if weight is not None and weight.dtype != "U8":
+                continue  # A float expert matrix has no scale tensor.
+            problems.append(f"Checkpoint tensor '{key}' is missing.")
+            continue
+          used.add(key)
+          expert_bytes += entry.end - entry.begin
+          if entry.dtype == "U8":
+            if entry.shape != shape:
+              problems.append(
+                  f"Checkpoint tensor '{key}' has shape {entry.shape}, expected"
+                  f" {shape}."
+              )
+          elif cfg.expert_storage == config_lib.EXPERT_STORAGE_LUT_RECORDS:
+            # The record bank copies the packed bytes as they are.
+            problems.append(
+                f"Checkpoint tensor '{key}' has dtype {entry.dtype} and shape"
+                f" {entry.shape}; a packed MXFP4 expert needs U8 {shape}."
+            )
+          elif entry.shape != float_shapes.get(suffix):
+            problems.append(
+                f"Checkpoint tensor '{key}' has dtype {entry.dtype} and shape"
+                f" {entry.shape}; expected packed {shape} or float"
+                f" {float_shapes.get(suffix)}."
+            )
+
+  ignored: dict[str, int] = {}
+  for key in index:
+    if key not in used:
+      group = key.split(".", 1)[0]
+      ignored[group] = ignored.get(group, 0) + 1
+  layout = (
+      patch.record_layout(cfg.moe_hidden_dim, cfg.moe_latent_dim)
+      if moe_blocks
+      else None
+  )
+  if (
+      layout is not None
+      and cfg.expert_storage == config_lib.EXPERT_STORAGE_LUT_RECORDS
+  ):
+    bank_bytes = len(moe_blocks) * cfg.moe_num_experts * layout.stride
+  else:
+    bank_bytes = 0
+  return {
+      "blocks": [
+          {
+              "index": block.index,
+              "block_index": block.block_index,
+              "code": block.code,
+              "mixer_layer": block.mixer_layer,
+              "ffn_layer": block.ffn_layer,
+          }
+          for block in cfg.blocks
+      ],
+      "expert_storage": cfg.expert_storage,
+      "num_checkpoint_tensors": len(index),
+      "num_dense_parameters": num_parameters,
+      "dense_bytes_fp32": dense_bytes,
+      "expert_checkpoint_bytes": expert_bytes,
+      "bank_bytes": bank_bytes,
+      "ignored_key_groups": dict(sorted(ignored.items())),
+      "problems": problems,
+  }
+
+
+# ------------------------------------------------------------------------------
+# D. Expert bank.
+# ------------------------------------------------------------------------------
+
+
+class SafetensorsRecordSource:
+  """Reads the records of the routed experts straight from the checkpoint.
+
+  A record is the raw bytes of an expert's four packed tensors, in the order
+  up codes, up scales, down codes, down scales. Nothing is decoded.
+  """
+
+  def __init__(self, input_dir: str, cfg: config_lib.NemoChonkConfig):
+    self._index = extension_lib.read_safetensors_index(input_dir)
+    self._layers = [block.ffn_layer for block in _moe_blocks(cfg)]
+    self._shapes = _expert_tensor_shapes(cfg)
+    self._files: dict[str, Any] = {}
+
+  def _read(self, key: str, shape: tuple[int, int]) -> bytes:
+    """Returns the bytes of checkpoint tensor `key`, a U8 tensor of `shape`."""
+    entry = self._index.get(key)
+    if entry is None:
+      raise ValueError(f"Checkpoint tensor '{key}' is missing.")
+    if entry.dtype != "U8" or entry.shape != shape:
+      raise ValueError(
+          f"Checkpoint tensor '{key}' has dtype {entry.dtype} and shape"
+          f" {entry.shape}; a packed MXFP4 expert needs U8 {shape}."
+      )
+    if entry.path not in self._files:
+      self._files[entry.path] = open(entry.path, "rb")
+    f = self._files[entry.path]
+    f.seek(entry.begin)
+    data = f.read(entry.end - entry.begin)
+    if len(data) != shape[0] * shape[1]:
+      raise ValueError(f"Checkpoint tensor '{key}' is truncated.")
+    return data
+
+  def __call__(self, bank_index: int, expert: int) -> bytes:
+    prefix = f"layers.{self._layers[bank_index]}.experts.{expert}"
+    return b"".join(
+        self._read(f"{prefix}.{suffix}", shape)
+        for suffix, shape in self._shapes.items()
+    )
+
+  def close(self) -> None:
+    for f in self._files.values():
+      f.close()
+    self._files.clear()
+
+
+def write_expert_bank(
+    weights_file: str,
+    cfg: config_lib.NemoChonkConfig,
+    record_source: RecordSource,
+) -> list[dict[str, int]]:
+  """Appends the record bank of every MoE layer to the weights file.
+
+  The bank starts at the next multiple of the record alignment. A layer's
+  records are consecutive, one per expert, each zero-padded to the stride.
+
+  Args:
+    weights_file: The weights file of the prefill/decode model; created if
+      absent.
+    cfg: The exported model config.
+    record_source: `(bank_index, expert) -> record bytes`.
+
+  Returns:
+    Per MoE layer, in block order: `bank_index`, `block_index` and the
+    `offset` and `length` of its records in the weights file.
+  """
+  layout = patch.record_layout(cfg.moe_hidden_dim, cfg.moe_latent_dim)
+  layers = []
+  with open(weights_file, "ab") as f:
+    position = f.seek(0, os.SEEK_END)
+    padding = -position % patch.RECORD_ALIGNMENT
+    f.write(bytes(padding))
+    position += padding
+    record_padding = bytes(layout.stride - layout.payload)
+    for bank_index, block in enumerate(_moe_blocks(cfg)):
+      offset = position
+      for expert in range(cfg.moe_num_experts):
+        record = record_source(bank_index, expert)
+        if len(record) != layout.payload:
+          raise ValueError(
+              f"Record of expert {expert} in MoE layer {bank_index} has"
+              f" {len(record)} bytes, expected {layout.payload}."
+          )
+        f.write(record)
+        f.write(record_padding)
+        position += layout.stride
+      layers.append({
+          "bank_index": bank_index,
+          "block_index": block.block_index,
+          "offset": offset,
+          "length": position - offset,
+      })
+  return layers
+
+
+def _bank_metadata(
+    cfg: config_lib.NemoChonkConfig, layers: Sequence[Mapping[str, int]]
+) -> dict[str, Any]:
+  return patch.bank_metadata(
+      num_experts=cfg.moe_num_experts,
+      latent_dim=cfg.moe_latent_dim,
+      hidden_dim=cfg.moe_hidden_dim,
+      layers=layers,
+  )
+
+
+def _inline_appended_payloads(model: Any, model_bytes: bytes) -> None:
+  """Moves payloads stored after the flatbuffer back into the object tree.
+
+  A `.tflite` may keep large buffers and custom options behind the flatbuffer
+  and reference them by file offset. Repacking the object tree without them
+  would silently corrupt the model.
+
+  Args:
+    model: The model object tree unpacked from `model_bytes`. It is changed in
+      place.
+    model_bytes: The `.tflite` file contents.
+  """
+  total = 0
+  for buffer in model.buffers or []:
+    offset, size = int(buffer.offset or 0), int(buffer.size or 0)
+    if offset > 1 and size > 0:
+      buffer.data = np.frombuffer(
+          model_bytes, dtype=np.uint8, count=size, offset=offset
+      )
+    buffer.offset = 0
+    buffer.size = 0
+    if buffer.data is not None:
+      total += len(buffer.data)
+  for subgraph in model.subgraphs or []:
+    for op in subgraph.operators or []:
+      offset = int(op.largeCustomOptionsOffset or 0)
+      size = int(op.largeCustomOptionsSize or 0)
+      if offset > 1 and size > 0:
+        op.customOptions = np.frombuffer(
+            model_bytes, dtype=np.uint8, count=size, offset=offset
+        )
+      op.largeCustomOptionsOffset = 0
+      op.largeCustomOptionsSize = 0
+      if op.customOptions is not None:
+        total += len(op.customOptions)
+  if total > _MAX_INLINE_BYTES:
+    raise ValueError(
+        f"The model holds {total} bytes of in-graph data: dense weights were"
+        " not externalized."
+    )
+
+
+def _group_index(model: Any, name: str) -> int:
+  """Returns the index of the external buffer group `name`, adding it if new."""
+  if model.externalBufferGroups is None:
+    model.externalBufferGroups = []
+  if not model.externalBufferGroups:
+    # Index 0 is reserved: it means "no group".
+    placeholder = schema.ExternalBufferGroupT()
+    placeholder.name = ""
+    model.externalBufferGroups.append(placeholder)
+  for index, group in enumerate(model.externalBufferGroups):
+    group_name = group.name
+    if isinstance(group_name, bytes):
+      group_name = group_name.decode("utf-8")
+    if group_name == name:
+      return index
+  group = schema.ExternalBufferGroupT()
+  group.name = name
+  model.externalBufferGroups.append(group)
+  return len(model.externalBufferGroups) - 1
+
+
+def patch_model_for_bank(
+    model_bytes: bytes,
+    cfg: config_lib.NemoChonkConfig,
+    layers: Sequence[Mapping[str, int]],
+) -> bytes:
+  """Binds the `moe` ops of a prefill/decode model to the record bank.
+
+  Adds one external buffer per MoE layer (`packing` is the records format
+  name), replaces the records operand of every `lut_records` `moe` op with a
+  `UINT8 [num_experts, stride]` tensor backed by its layer's external buffer,
+  and adds a metadata entry describing the bank.
+
+  Args:
+    model_bytes: The `.tflite` file contents.
+    cfg: The exported model config.
+    layers: The bank layout from `write_expert_bank`.
+
+  Returns:
+    The patched `.tflite` file contents.
+
+  Raises:
+    ValueError: If a `moe` op refers to a MoE layer the bank does not hold, a
+      layer has no `moe` op, or dense weights are still in the graph.
+  """
+  model = schema.ModelT.InitFromPackedBuf(model_bytes, 0)
+  _inline_appended_payloads(model, model_bytes)
+  layout = patch.record_layout(cfg.moe_hidden_dim, cfg.moe_latent_dim)
+  group = _group_index(model, patch.WEIGHT_GROUP)
+  if model.externalBuffers is None:
+    model.externalBuffers = []
+  buffer_ids = {}
+  for layer in layers:
+    external = schema.ExternalBufferT()
+    # External buffer ids have the top bit set, so that they cannot be taken
+    # for ordinary buffer indices.
+    external.id = (1 << 31) | len(model.externalBuffers)
+    external.group = group
+    external.offset = int(layer["offset"])
+    external.length = int(layer["length"])
+    external.packing = patch.RECORDS_FORMAT
+    model.externalBuffers.append(external)
+    buffer_ids[int(layer["bank_index"])] = external.id
+
+  bound: set[int] = set()
+  for subgraph in model.subgraphs or []:
+    # One records tensor per MoE layer per subgraph. Stub operands are never
+    # reused: identical constants may have been merged across layers.
+    records_tensors: dict[int, int] = {}
+    for op in subgraph.operators or []:
+      code = model.operatorCodes[op.opcodeIndex]
+      if (
+          max(int(code.builtinCode), int(code.deprecatedBuiltinCode))
+          != schema.BuiltinOperator.CUSTOM
+      ):
+        continue
+      custom_code = code.customCode
+      if isinstance(custom_code, bytes):
+        custom_code = custom_code.decode("utf-8")
+      if custom_code != patch.MOE_CUSTOM_CODE:
+        continue
+      options = verify.moe_options(op)
+      if options.get("weight_type") != patch.WEIGHT_TYPE_LUT_RECORDS:
+        continue
+      bank_index = int(options["bank_index"])
+      if bank_index not in buffer_ids:
+        raise ValueError(
+            f"A moe op refers to MoE layer {bank_index}, which the bank does"
+            " not hold."
+        )
+      if bank_index not in records_tensors:
+        tensor = schema.TensorT()
+        tensor.name = f"nemochonk.moe_records.{bank_index}"
+        tensor.type = schema.TensorType.UINT8
+        tensor.shape = [cfg.moe_num_experts, layout.stride]
+        tensor.buffer = 0
+        tensor.externalBuffer = buffer_ids[bank_index]
+        subgraph.tensors.append(tensor)
+        records_tensors[bank_index] = len(subgraph.tensors) - 1
+      inputs = [int(i) for i in op.inputs]
+      inputs[patch.MOE_RECORDS_OPERAND] = records_tensors[bank_index]
+      op.inputs = inputs
+      bound.add(bank_index)
+  missing = sorted(set(buffer_ids) - bound)
+  if missing:
+    raise ValueError(f"No moe op found for MoE layers {missing}.")
+
+  metadata_buffer = schema.BufferT()
+  metadata_buffer.data = np.frombuffer(
+      json.dumps(_bank_metadata(cfg, layers)).encode("utf-8"), dtype=np.uint8
+  )
+  model.buffers.append(metadata_buffer)
+  entry = schema.MetadataT()
+  entry.name = patch.RECORDS_FORMAT
+  entry.buffer = len(model.buffers) - 1
+  if model.metadata is None:
+    model.metadata = []
+  model.metadata.append(entry)
+
+  builder = flatbuffers.Builder(len(model_bytes) + (1 << 16))
+  builder.Finish(model.Pack(builder), file_identifier=b"TFL3")
+  return bytes(builder.Output())
+
+
+def _prefill_decode_sections(toml_path: str) -> tuple[str, str | None]:
+  """Returns the data paths of the prefill/decode model and weights sections."""
+  with open(toml_path, "rb") as f:
+    sections = tomllib.load(f).get("section", [])
+  parent = os.path.dirname(toml_path)
+
+  def find(section_type: str) -> str | None:
+    for section in sections:
+      if section.get("section_type") == section_type and str(
+          section.get("model_type", "")
+      ).endswith(_PREFILL_DECODE_SUFFIX):
+        path = section["data_path"]
+        return path if os.path.isabs(path) else os.path.join(parent, path)
+    return None
+
+  model_path = find(_SECTION_MODEL)
+  if model_path is None:
+    raise ValueError("The bundle has no prefill/decode model section.")
+  return model_path, find(_SECTION_WEIGHTS)
+
+
+def attach_expert_bank(
+    litertlm_in: str,
+    litertlm_out: str,
+    cfg: config_lib.NemoChonkConfig,
+    record_source: RecordSource,
+    work_dir: str,
+) -> dict[str, Any]:
+  """Adds the routed expert bank to an exported bundle.
+
+  Args:
+    litertlm_in: The bundle from the graph export (stub records operands).
+    litertlm_out: The bundle to write.
+    cfg: The exported model config.
+    record_source: `(bank_index, expert) -> record bytes`.
+    work_dir: Scratch directory.
+
+  Returns:
+    The bank metadata (see `patch.bank_metadata`).
+  """
+  unpack_dir = os.path.join(work_dir, "unpacked")
+  if os.path.exists(unpack_dir):
+    shutil.rmtree(unpack_dir)
+  toml_path = litertlm_builder.unpack(litertlm_in, unpack_dir)
+  model_path, weights_path = _prefill_decode_sections(toml_path)
+  if weights_path is None:
+    # No dense weight was externalized: start a weights section for the bank.
+    weights_path = os.path.join(unpack_dir, "nemochonk_expert_bank.bin")
+    with open(weights_path, "wb"):
+      pass
+    with open(toml_path, "a") as f:
+      f.write(
+          "\n[[section]]\n"
+          f'section_type = "{_SECTION_WEIGHTS}"\n'
+          f'model_type = "{_PREFILL_DECODE_SUFFIX}"\n'
+          f'data_path = "{os.path.basename(weights_path)}"\n'
+      )
+  layers = write_expert_bank(weights_path, cfg, record_source)
+  with open(model_path, "rb") as f:
+    model_bytes = f.read()
+  patched = patch_model_for_bank(model_bytes, cfg, layers)
+  del model_bytes
+  with open(model_path, "wb") as f:
+    f.write(patched)
+  del patched
+  os.makedirs(os.path.dirname(os.path.abspath(litertlm_out)), exist_ok=True)
+  # The sections are written as they are: the dense weights are already
+  # external and the records must keep their offsets.
+  litertlm_builder.pack(toml_path, litertlm_out, weights_in_model_graph=True)
+  return _bank_metadata(cfg, layers)
+
+
+# ------------------------------------------------------------------------------
+# Driver.
+# ------------------------------------------------------------------------------
+
+
+def _plan_rows(plan: Any) -> list[dict[str, str]]:
+  return [
+      {"setting": setting, "value": value, "source": source}
+      for setting, value, source in plan.summary_rows()
+  ]
+
+
+def run_export(
+    *,
+    input_dir: str,
+    output_dir: str,
+    work_dir: str | None = None,
+    max_blocks: int | None = None,
+    block_indices: str | Sequence[int] | None = None,
+    expert_format: str = extension_lib.EXPERT_FORMAT_MXFP4,
+    externalize_experts: bool = True,
+    moe_implementation: str = extension_lib.MOE_IMPLEMENTATION_CUSTOM_OP,
+    quantization_recipe: str | None = None,
+    prefill_lengths: Sequence[int] = (128,),
+    cache_length: int = 4096,
+    max_num_tokens: int | None = None,
+    llm_metadata_pbtext: str | None = None,
+    dry_run: bool = False,
+    verify_export: bool = True,
+    keep_work_dir: bool = False,
+    record_source: RecordSource | None = None,
+) -> dict[str, Any]:
+  """Exports a NemoChonk checkpoint; returns the export report.
+
+  Args:
+    input_dir: Checkpoint directory.
+    output_dir: Receives `model.litertlm` and `export_report.json`.
+    work_dir: Scratch directory; defaults to `<output_dir>/work`.
+    max_blocks: Export only the first `max_blocks` fused blocks.
+    block_indices: Export only these fused-block ids.
+    expert_format: Format of the routed experts in the bundle.
+    externalize_experts: Whether the routed experts are an external record bank.
+    moe_implementation: `custom_op` or `decomposed`.
+    quantization_recipe: Post-conversion recipe for the dense weights.
+    prefill_lengths: Prefill signature lengths.
+    cache_length: Number of positions the DSA caches hold.
+    max_num_tokens: `max_num_tokens` of the LLM metadata.
+    llm_metadata_pbtext: LlmMetadata text proto to package.
+    dry_run: Only resolve the plan and run the preflight.
+    verify_export: Whether to verify the bundle.
+    keep_work_dir: Whether to keep the scratch directory.
+    record_source: Overrides where expert records are read from.
+
+  Returns:
+    The report, also written to `<output_dir>/export_report.json` unless
+    `dry_run`.
+
+  Raises:
+    ValueError: If the preflight or the verification finds problems.
+  """
+  if work_dir is None:
+    work_dir = os.path.join(output_dir, "work")
+  options = {
+      "max_blocks": max_blocks,
+      "block_indices": block_indices,
+      "moe_implementation": moe_implementation,
+      "expert_format": expert_format,
+      "externalize_experts": externalize_experts,
+  }
+  cfg = extension_lib.load_nemochonk_config(input_dir, options=options)
+  extension = extension_lib.NemoChonkExtension()
+  os.makedirs(work_dir, exist_ok=True)
+  view = stage_hf_view(input_dir, work_dir)
+  export_dir = os.path.join(work_dir, "export")
+  export_kwargs = dict(
+      model=view,
+      output_dir=export_dir,
+      task="text_generation",
+      target="cpu_gpu",
+      model_extension=extension,
+      weights_dir=input_dir,
+      use_v2=True,
+      delete_in_memory_params=True,
+      bundle_litert_lm=True,
+      externalize_weights=True,
+      keep_temporary_files=True,
+      tokenizer_path_override=os.path.join(view, "tokenizer.json"),
+      litert_lm_llm_metadata_override=llm_metadata_pbtext or "none",
+      prefill_lengths=[int(length) for length in prefill_lengths],
+      cache_length=int(cache_length),
+      quantization_recipe=quantization_recipe,
+      moe_implementation=moe_implementation,
+      expert_format=expert_format,
+      externalize_experts=externalize_experts,
+  )
+  if max_blocks is not None:
+    export_kwargs["max_blocks"] = int(max_blocks)
+  if block_indices is not None:
+    export_kwargs["block_indices"] = block_indices
+  if max_num_tokens is not None:
+    export_kwargs["llm_metadata_max_num_tokens_override"] = int(max_num_tokens)
+
+  report: dict[str, Any] = {
+      "input_dir": input_dir,
+      "moe_implementation": moe_implementation,
+      "expert_format": expert_format,
+      "externalize_experts": bool(externalize_experts),
+      "peak_rss_bytes": {},
+  }
+  report["preflight"] = preflight(input_dir, cfg)
+  report["peak_rss_bytes"]["preflight"] = _peak_rss_bytes()
+  if dry_run:
+    plan = export_pkg.export(dry_run=True, **export_kwargs)
+    report["plan"] = _plan_rows(plan)
+    if not keep_work_dir:
+      shutil.rmtree(work_dir, ignore_errors=True)
+    return report
+  if report["preflight"]["problems"]:
+    raise ValueError(
+        "The checkpoint does not fit the model:\n"
+        + "\n".join(report["preflight"]["problems"])
+    )
+
+  if os.path.exists(export_dir):
+    shutil.rmtree(export_dir)
+  plan = export_pkg.export(**export_kwargs)
+  report["plan"] = _plan_rows(plan)
+  report["peak_rss_bytes"]["graph_export"] = _peak_rss_bytes()
+  exported = plan.artifacts.litert_lm_model_path
+
+  os.makedirs(output_dir, exist_ok=True)
+  litertlm_path = os.path.join(output_dir, LITERTLM_NAME)
+  own_source = None
+  if (
+      cfg.expert_storage == config_lib.EXPERT_STORAGE_LUT_RECORDS
+      and _moe_blocks(cfg)
+  ):
+    if record_source is None:
+      own_source = SafetensorsRecordSource(input_dir, cfg)
+      record_source = own_source
+    try:
+      report["expert_bank"] = attach_expert_bank(
+          exported, litertlm_path, cfg, record_source, work_dir
+      )
+    finally:
+      if own_source is not None:
+        own_source.close()
+    report["peak_rss_bytes"]["expert_bank"] = _peak_rss_bytes()
+  else:
+    shutil.copyfile(exported, litertlm_path)
+  report["litertlm_path"] = litertlm_path
+  report["litertlm_bytes"] = os.path.getsize(litertlm_path)
+
+  if verify_export:
+    source = None
+    if "expert_bank" in report:
+      source = SafetensorsRecordSource(input_dir, cfg)
+    try:
+      report["verification"] = verify.verify_litertlm(
+          litertlm_path,
+          cfg,
+          moe_implementation=moe_implementation,
+          prefill_lengths=[int(length) for length in prefill_lengths],
+          record_source=source,
+          strict=True,
+      )
+    finally:
+      if source is not None:
+        source.close()
+    report["peak_rss_bytes"]["verification"] = _peak_rss_bytes()
+  with open(os.path.join(output_dir, REPORT_NAME), "w") as f:
+    json.dump(report, f, indent=2)
+  if not keep_work_dir:
+    shutil.rmtree(work_dir, ignore_errors=True)
+  return report
+
+
+def main(argv: Sequence[str]) -> None:
+  if len(argv) > 1:
+    raise app.UsageError(f"Unexpected positional arguments: {argv[1:]}")
+  if not _INPUT_DIR.value:
+    raise app.UsageError("--input_dir is required.")
+  if not _OUTPUT_DIR.value and not _DRY_RUN.value:
+    raise app.UsageError("--output_dir is required unless --dry_run.")
+  output_dir = _OUTPUT_DIR.value or _WORK_DIR.value
+  if not output_dir:
+    raise app.UsageError("--dry_run needs --work_dir or --output_dir.")
+  report = run_export(
+      input_dir=_INPUT_DIR.value,
+      output_dir=output_dir,
+      work_dir=_WORK_DIR.value,
+      max_blocks=_MAX_BLOCKS.value,
+      block_indices=_BLOCK_INDICES.value,
+      expert_format=_EXPERT_FORMAT.value,
+      externalize_experts=_EXTERNALIZE_EXPERTS.value,
+      moe_implementation=_MOE_IMPLEMENTATION.value,
+      quantization_recipe=_QUANTIZATION_RECIPE.value,
+      prefill_lengths=[int(length) for length in _PREFILL_LENGTHS.value],
+      cache_length=_CACHE_LENGTH.value,
+      max_num_tokens=_MAX_NUM_TOKENS.value,
+      llm_metadata_pbtext=_LLM_METADATA_PBTEXT.value,
+      dry_run=_DRY_RUN.value,
+      verify_export=_VERIFY.value,
+      keep_work_dir=_KEEP_WORK_DIR.value,
+  )
+  print(json.dumps(report, indent=2))
+  problems = report["preflight"]["problems"]
+  if problems:
+    raise app.UsageError(
+        "The checkpoint does not fit the model:\n" + "\n".join(problems)
+    )
+
+
+if __name__ == "__main__":
+  app.run(main)
