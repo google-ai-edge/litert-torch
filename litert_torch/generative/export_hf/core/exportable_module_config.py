@@ -327,6 +327,20 @@ class ExportableModuleConfig:
   cache_length_dim: torch.export.Dim | None = None
   prefill_length_dim: torch.export.Dim | None = None
   externalize_rope: bool = False
+  # Per-layer static KV cache quantization, `{layer_index: (k_scale,
+  # v_scale)}`, resolved and validated by a `ModelExtension` from its own flags
+  # (e.g. `--kv_scales_json` for Gemma 4). The listed layers get symmetric
+  # per-tensor INT8 KV caches written by `odml.cache_update`; every other layer
+  # keeps the float cache dtype.
+  kv_cache_scales: dict[int, tuple[float, float]] | None = None
+  # Per-layer per-channel KV cache equalization scales, `{layer_index: (m_k,
+  # m_v)}`, resolved and validated by a `ModelExtension` when `--kv_scales_json`
+  # includes `channel_scales`. Q/K norm gains are folded by `* m_k` / `/ m_k`,
+  # V is scaled by `1 / m_v` before `odml.cache_update`, and `odml.sdpa_transposed`
+  # output is scaled by `m_v`.
+  kv_cache_channel_scales: (
+      dict[int, tuple[tuple[float, ...], tuple[float, ...]]] | None
+  ) = None
   _explicit_export_audio_encoder: bool | None = dataclasses.field(
       default=None, repr=False
   )
@@ -605,6 +619,50 @@ class ExportableModuleConfig:
       ) * 32
 
     self._validate_dtype_and_v2_options()
+    if self.kv_cache_scales or self.kv_cache_channel_scales is not None:
+      self._validate_static_kv_cache()
+
+  def _validate_static_kv_cache(self) -> None:
+    """Rejects options that cannot emit native static INT8 KV caches.
+
+    `kv_cache_scales` is honoured only when the cache is written by
+    `odml.cache_update` and read by `odml.sdpa_transposed` in a Converter V2
+    export, with K `[1, H, S, D]` and V `[1, H, D, S]` caches of a static
+    length. Any other combination would store unquantized values in an integer
+    cache, or dequantize the whole cache in the graph, so it fails here instead
+    of exporting a model that only looks quantized.
+    """
+    required = []
+    if not self.use_v2:
+      required.append("use_v2=True")
+    if not self.apply_gpu_composites:
+      required.append("apply_gpu_composites=True")
+    if not self.use_sdpa_composite:
+      required.append("use_sdpa_composite=True")
+    if self.k_ts_idx != 2:
+      required.append("k_ts_idx=2")
+    if self.v_ts_idx != 3:
+      required.append("v_ts_idx=3")
+    if self.split_cache:
+      required.append("split_cache=False")
+    if self.enable_dynamic_shape:
+      required.append("enable_dynamic_shape=False")
+    if self.cache_implementation != "LiteRTLMCache":
+      required.append("cache_implementation='LiteRTLMCache'")
+    if self.kv_cache_channel_scales is not None:
+      if not self.kv_cache_scales or set(self.kv_cache_channel_scales) != set(
+          self.kv_cache_scales
+      ):
+        raise ValueError(
+            "kv_cache_channel_scales requires kv_cache_scales with the exact"
+            " same layer set."
+        )
+    if required:
+      raise ValueError(
+          "Static INT8 KV cache quantization (KV scales) requires: "
+          + ", ".join(required)
+          + "."
+      )
 
   def _validate_attention_kv_block_size(self) -> None:
     """Rejects attention_kv_block_size values that wouldn't take effect."""

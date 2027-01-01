@@ -15,6 +15,7 @@
 """Patches for Gemma4 model for on-device deployment."""
 
 import contextlib
+import copy
 from litert_torch.backend import optimization_barrier as optimization_barrier_lib
 from litert_torch.backend.torch_tfl import _ops as _  # Registers torch.ops.tfl.*
 from litert_torch.generative.export_hf.core import fused_linear
@@ -70,6 +71,18 @@ class Gemma4RMSNorm(torch.nn.Module):
     return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
+def _has_static_kv_scales(past_key_values, layer_idx: int) -> bool:
+  """Returns whether the KV cache of `layer_idx` is statically quantized."""
+  layers = getattr(past_key_values, "layers", None)
+  if layers is None or layer_idx >= len(layers):
+    return False
+  layer = layers[layer_idx]
+  return (
+      getattr(layer, "kv_scale_k", None) is not None
+      and getattr(layer, "kv_scale_v", None) is not None
+  )
+
+
 def get_prefill_skip_cache_update_override(
     config, layer_idx: int
 ) -> bool | None:
@@ -109,6 +122,41 @@ def get_prefill_skip_cache_update_override(
   return None
 
 
+def is_sliding_prefill(
+    is_sliding: bool, seq_len: int, key_states, attention_mask
+) -> bool:
+  """Returns whether a sliding-window layer is traced as a prefill chunk.
+
+  Several tokens in one call are either a prefill chunk or an MTP verify step.
+  A prefill chunk attends over the old ring buffer plus the chunk itself, so
+  its mask is wider than the ring. A verify step writes its tokens first and
+  then attends over the ring like decode, with a mask as wide as the ring.
+  This is the rule `ring_buffer_sdpa` picks its split path by.
+
+  Args:
+    is_sliding: Whether the layer is a sliding-window layer.
+    seq_len: Number of tokens in the call.
+    key_states: The layer's key states. With a ring buffer and GPU composites
+      this is the tuple from `LiteRTLMCacheLayer.update`, whose third item is
+      the cache layer. The split-cache attention passes a pair of tensors.
+    attention_mask: The layer's attention mask.
+
+  Returns:
+    Whether the layer attends over the old ring buffer before the write.
+  """
+  if not is_sliding or seq_len <= 1:
+    return False
+  layer = (
+      key_states[2]
+      if isinstance(key_states, tuple) and len(key_states) > 2
+      else None
+  )
+  ring_size = getattr(layer, "max_cache_len", None)
+  if ring_size is not None and attention_mask is not None:
+    return attention_mask.shape[-1] > ring_size
+  return True
+
+
 def resolve_skip_cache_update(
     is_kv_shared_layer: bool,
     prefill_override: bool | None,
@@ -121,8 +169,8 @@ def resolve_skip_cache_update(
   By default KV-shared layers skip the write and the donor writes first. The
   prefill override applies only where it matters and is affordable:
     * Sliding-window prefill: its split path reads the old ring buffer. Decode
-      keeps write-then-attend, since the evicted slot lies outside every
-      reader's window.
+      and MTP verify keep write-then-attend, since the evicted slots lie
+      outside every reader's window.
     * Live readers: moving the write to the last reader makes it depend on
       that reader's attention output, which keeps every KV-shared layer alive.
       When their outputs are unused the donor writes directly and the readers
@@ -131,8 +179,8 @@ def resolve_skip_cache_update(
   Args:
     is_kv_shared_layer: Whether the layer reuses a donor's KV cache.
     prefill_override: From `get_prefill_skip_cache_update_override`.
-    is_sliding_prefill: Whether this is a sliding-window layer traced with more
-      than one token.
+    is_sliding_prefill: Whether this is a sliding-window layer traced as a
+      prefill chunk, see `is_sliding_prefill`.
     shared_kv_readers_live: Whether the KV-shared layers' outputs are used by
       the traced signature.
 
@@ -222,6 +270,7 @@ try:
         fuse_qkv: bool = False,
         use_rope_composite: bool = False,
         use_qkv_norm_rope_composite: bool = False,
+        kv_channel_scales: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
     ):
       super().__init__()
       self.o_proj = original_attn.o_proj
@@ -292,6 +341,55 @@ try:
             self.v_size = self.k_size
           else:
             self.v_size = 0
+
+      if kv_channel_scales is not None and not self.is_kv_shared_layer:
+        m_k_vals, m_v_vals = kv_channel_scales
+        if len(m_k_vals) != self.head_dim or len(m_v_vals) != self.head_dim:
+          raise ValueError(
+              f"Layer {self.layer_idx} kv_channel_scales lengths"
+              f" ({len(m_k_vals)}, {len(m_v_vals)}) must equal head_dim"
+              f" ({self.head_dim})."
+          )
+        m_v_tensor = torch.tensor(m_v_vals, dtype=torch.float32)
+        if self.q_norm.weight.is_meta:
+          # Converter V2 checkpoint-streamed path: Q/K norm gains are rescaled
+          # in `Gemma4Extension.resolve_checkpoint_tensor`, while these CPU
+          # buffers are moved to meta and served by `buffers_on_meta`.
+          self.register_buffer(
+              "kv_v_inv_scale", 1.0 / m_v_tensor, persistent=False
+          )
+          self.register_buffer("kv_v_scale", m_v_tensor, persistent=False)
+        else:
+          device = self.q_norm.weight.device
+          self.register_buffer(
+              "kv_v_inv_scale",
+              (1.0 / m_v_tensor).to(device=device),
+              persistent=False,
+          )
+          self.register_buffer(
+              "kv_v_scale",
+              m_v_tensor.to(device=device),
+              persistent=False,
+          )
+          m_k_tensor = torch.tensor(
+              m_k_vals, dtype=torch.float32, device=device
+          )
+          self.q_norm = copy.deepcopy(original_attn.q_norm)
+          self.k_norm = copy.deepcopy(original_attn.k_norm)
+          with torch.no_grad():
+            self.q_norm.weight.copy_(
+                (self.q_norm.weight.float() * m_k_tensor).to(
+                    dtype=self.q_norm.weight.dtype
+                )
+            )
+            self.k_norm.weight.copy_(
+                (self.k_norm.weight.float() / m_k_tensor).to(
+                    dtype=self.k_norm.weight.dtype
+                )
+            )
+      else:
+        self.register_buffer("kv_v_inv_scale", None, persistent=False)
+        self.register_buffer("kv_v_scale", None, persistent=False)
 
     def _get_rope_base(self) -> float:
       rope_base = 500000.0
@@ -542,10 +640,20 @@ try:
           value_states = self.v_norm(v.view(hidden_shape))
           value_states = value_states.transpose(1, 2)
 
+      if self.kv_v_inv_scale is not None and not self.is_kv_shared_layer:
+        value_states = value_states * self.kv_v_inv_scale.to(
+            dtype=value_states.dtype
+        )
+
       if past_key_values is not None and not self.is_kv_shared_layer:
         key_states, value_states = past_key_values.update(
             key_states, value_states, self.layer_idx
         )
+        if _has_static_kv_scales(past_key_values, self.layer_idx):
+          # A statically quantized (INT8) cache: `odml.sdpa_transposed` needs
+          # the cache layer to read `scale_k` / `scale_v`. Float caches keep
+          # tracing exactly as before.
+          kwargs["past_key_value"] = past_key_values
       if self.store_full_length_kv:
         shared_kv_states[self.layer_type] = key_states, value_states
 
@@ -564,10 +672,26 @@ try:
           self.prefill_skip_cache_update_override
           if kwargs.get("use_fused_sdpa_cache_update", False)
           else None,
-          is_sliding_prefill=bool(self.is_sliding) and input_shape[-1] > 1,
+          is_sliding_prefill=is_sliding_prefill(
+              bool(self.is_sliding),
+              input_shape[-1],
+              key_states,
+              attention_mask,
+          ),
           # The readers' outputs only reach the signature through the logits.
           shared_kv_readers_live=kwargs.get("prefill_logits", True),
       )
+      use_sdpa_v_scale = (
+          self.kv_v_scale is not None
+          and self.config._attn_implementation == "lrt_transposed_attention"
+          and (
+              bool(kwargs.get("apply_gpu_composites", False))
+              or bool(kwargs.get("use_sdpa_composite", False))
+              or bool(kwargs.get("sdpa_use_composite", False))
+          )
+      )
+      if use_sdpa_v_scale:
+        kwargs["v_output_scale"] = self.kv_v_scale
       attn_output, attn_weights = attention_interface(
           self,
           query_states,
@@ -579,6 +703,8 @@ try:
           sliding_window=self.sliding_window,
           **kwargs,
       )
+      if self.kv_v_scale is not None and not use_sdpa_v_scale:
+        attn_output = attn_output * self.kv_v_scale.to(dtype=attn_output.dtype)
 
       attn_output = attn_output.reshape(*input_shape, -1).contiguous()
       attn_output = self.o_proj(attn_output)
@@ -660,6 +786,10 @@ try:
     use_rope = export_config.use_rope_composite
     use_qkv_norm_rope = export_config.use_qkv_norm_rope_composite
     use_swiglu = getattr(export_config, "use_swiglu_composite", False)
+    kv_scales_map = getattr(export_config, "kv_cache_scales", None) or {}
+    kv_channel_scales_map = (
+        getattr(export_config, "kv_cache_channel_scales", None) or {}
+    )
     print(
         "Gemma4 model patch applied. "
         f"fuse_gate_up={fuse_gate_up}, fuse_qkv={fuse_qkv}, "
@@ -685,6 +815,8 @@ try:
               or use_rope
               or use_qkv_norm_rope
               or getattr(export_config, "split_cache", False)
+              or bool(kv_scales_map)
+              or bool(kv_channel_scales_map)
           ):
             print(
                 f"Replacing Attention: {child_name} "
@@ -696,14 +828,18 @@ try:
                 fuse_qkv=fuse_qkv or use_qkv_norm_rope,
                 use_rope_composite=use_rope,
                 use_qkv_norm_rope_composite=use_qkv_norm_rope,
+                kv_channel_scales=kv_channel_scales_map.get(child.layer_idx),
             )
             setattr(module, child_name, fused)
             replaced_modules.append((module, child_name, child))
         else:
           replace_modules(child)
 
-    replace_modules(model)
     try:
+      # Inside the `try`: a module that cannot be built, such as an attention
+      # layer whose `kv_channel_scales` do not fit its head, raises after the
+      # modules before it are replaced. Those must be put back too.
+      replace_modules(model)
       yield
     finally:
       for module, name, original in reversed(replaced_modules):

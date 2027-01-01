@@ -237,6 +237,7 @@ def transposed_attention(
         skip_cache_update=skip_cache_update,
         use_fused_sdpa_cache_update=use_fused_sdpa_cache_update,
         runtime_param_tensor=kwargs.get("runtime_param_tensor", None),
+        v_output_scale=kwargs.get("v_output_scale", None),
     )
     return sdpa_out, None
 

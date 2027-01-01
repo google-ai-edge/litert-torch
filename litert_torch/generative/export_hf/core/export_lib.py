@@ -1855,12 +1855,18 @@ def export_additional_models_impl(
   sample_inputs = embedder_module.get_sample_inputs(
       text_model_config, export_config
   )
+  weights_loader = source_model_artifacts.weights_loader
+  if getattr(embedder_module, 'weights_in_memory', False):
+    # The submodel holds weights that are not in the source checkpoint (e.g.
+    # an MTP drafter loaded from `assistant_model`), so the source
+    # checkpoint's loader has nothing to stream for it.
+    weights_loader = None
   _convert_and_export_module(
       embedder_module,
       sample_inputs,
       model_path,
       export_config,
-      source_model_artifacts.weights_loader,
+      weights_loader,
   )
   model_path = _quantize_and_cleanup(
       model_path,
