@@ -359,6 +359,34 @@ class ModelExtension:
     del model_config, export_config
     return None
 
+  def get_embedder_exportable(
+      self,
+      model_config: transformers.PretrainedConfig,
+      export_config: exportable_module_config.ExportableModuleConfig,
+  ) -> Any | None:
+    """Selects a custom exportable module class for the `embedder` graph.
+
+    Invoked when exporting the external embedder (`externalize_embedder`).
+    Override this when the model's token embedding needs a different graph
+    than the generic wrapper, e.g. its own token ID bounds checks instead of
+    the generic clamp of negative IDs to 0. The class is constructed as
+    `cls(embedding)` with `model.get_input_embeddings()` and must keep the
+    generic wrapper's interface (`get_sample_inputs`, `forward` returning
+    `{'embeddings': ...}`); subclassing
+    `core.external_emb.exportable_module.LiteRTExportableModuleForEmbedder` is
+    the simplest way.
+
+    Args:
+      model_config: Loaded `PretrainedConfig` for the checkpoint.
+      export_config: Active `ExportableModuleConfig`.
+
+    Returns:
+      An embedder exportable module class, or `None` to use the generic
+      `LiteRTExportableModuleForEmbedder`.
+    """
+    del model_config, export_config
+    return None
+
   def get_vision_exportables(
       self,
       model_config: transformers.PretrainedConfig,
@@ -1022,6 +1050,18 @@ class CompositeModelExtension(ModelExtension):
     """See base class."""
     for ext in reversed(self._extensions):
       res = ext.get_prefill_decode_exportables(model_config, export_config)
+      if res is not None:
+        return res
+    return None
+
+  def get_embedder_exportable(
+      self,
+      model_config: transformers.PretrainedConfig,
+      export_config: exportable_module_config.ExportableModuleConfig,
+  ) -> Any | None:
+    """See base class."""
+    for ext in reversed(self._extensions):
+      res = ext.get_embedder_exportable(model_config, export_config)
       if res is not None:
         return res
     return None

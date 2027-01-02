@@ -1235,9 +1235,13 @@ def export_embedder_model(
   # Patch model instance for export.
   with model_ext_patches.patch_model(model, model_type, export_config):
     embedding = model.get_input_embeddings()
-    embedder_module = external_emb_module.LiteRTExportableModuleForEmbedder(
-        embedding
+    embedder_cls = (
+        model_ext_exportables.get_embedder_exportable(
+            source_model_artifacts.model_config, export_config
+        )
+        or external_emb_module.LiteRTExportableModuleForEmbedder
     )
+    embedder_module = embedder_cls(embedding)
     weights_loader = source_model_artifacts.weights_loader
     if weights_loader is not None:
       weights_loader = weights_loader_lib.submodule_weights_loader(
