@@ -32,10 +32,9 @@ import logging
 import random
 from typing import List
 
-import transformers
-
 from sentencepiece import sentencepiece_model_pb2 as spm_model
 import sentencepiece as spm
+import transformers
 
 
 def _bytes_to_unicode():
@@ -143,7 +142,17 @@ def _add_token(
     type_ = spm_model.ModelProto.SentencePiece.NORMAL
 
   count_type = type_
-  normalized = _NORMALIZE_FUNCS[normalize_tokens](token, id_, tokenizer)
+  # Added and unknown tokens in byte-level vocabularies are literal text,
+  # not GPT-2 byte spellings. Decoding them may corrupt Unicode characters
+  # or raise for characters outside the byte alphabet. Keep non-byte-level
+  # normalization unchanged (e.g. SentencePiece-style whitespace pieces).
+  if type_ in (
+      spm_model.ModelProto.SentencePiece.USER_DEFINED,
+      spm_model.ModelProto.SentencePiece.UNKNOWN,
+  ) and _is_byte_level(tokenizer):
+    normalized = token
+  else:
+    normalized = _NORMALIZE_FUNCS[normalize_tokens](token, id_, tokenizer)
   if normalized == token:
     pass
   elif normalized in tokens_seen:
