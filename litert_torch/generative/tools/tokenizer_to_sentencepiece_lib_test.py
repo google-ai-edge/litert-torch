@@ -28,15 +28,13 @@ import os
 import tempfile
 from unittest import mock
 
-import transformers
-
 from absl.testing import absltest
 from absl.testing import parameterized
-
 from litert_torch.generative.tools import tokenizer_to_sentencepiece_lib
-
 from sentencepiece import sentencepiece_model_pb2 as spm_model
 import sentencepiece as spm
+import tokenizers
+import transformers
 
 _PIECE_TYPE = spm_model.ModelProto.SentencePiece
 
@@ -267,7 +265,8 @@ class TokenizerToSentencepieceLibTest(parameterized.TestCase):
     byte_pieces = [p.piece for p in proto.pieces if p.type == _PIECE_TYPE.BYTE]
     self.assertLen(byte_pieces, 256)
     appended = [
-        p.piece for p in list(proto.pieces)[len(vocab) :]
+        p.piece
+        for p in list(proto.pieces)[len(vocab) :]
         if p.type == _PIECE_TYPE.BYTE
     ]
     self.assertCountEqual(["<0xC0>", "<0xC1>"], appended)
@@ -287,6 +286,88 @@ class TokenizerToSentencepieceLibTest(parameterized.TestCase):
     hf_ids = self._hf_ids("é")
     self.assertLen(hf_ids, 1)
     self.assertEqual(hf_ids, self._spm_ids("é"))
+
+  @parameterized.product(
+      token=("café_control", "<|用户|>", "<|🎯|>", "<｜a▁b｜>", "<|plain|>"),
+      normalize_tokens=("none", "gpt2", "decode"),
+      special=(False, True),
+  )
+  def test_literal_added_tokens_survive_normalization(
+      self, token, normalize_tokens, special
+  ):
+    tokenizer = _build_tokenizer()
+    added = transformers.AddedToken(token, normalized=False, special=special)
+    if special:
+      tokenizer.add_special_tokens(
+          {"additional_special_tokens": [added]},
+          replace_extra_special_tokens=False,
+      )
+    else:
+      tokenizer.add_tokens([added])
+    token_id = tokenizer.convert_tokens_to_ids(token)
+    self.assertEqual(
+        [token_id], tokenizer.encode(token, add_special_tokens=False)
+    )
+
+    serialized = tokenizer_to_sentencepiece_lib.convert(
+        tokenizer, normalize_tokens
+    )
+    proto = spm_model.ModelProto.FromString(serialized)
+    processor = spm.SentencePieceProcessor()
+    processor.LoadFromSerializedProto(serialized)
+    self.assertEqual(token, proto.pieces[token_id].piece)
+    self.assertEqual(_PIECE_TYPE.USER_DEFINED, proto.pieces[token_id].type)
+    self.assertEqual(
+        [token_id],
+        tokenizer_to_sentencepiece_lib._encode_by_spm(processor, token),
+    )
+
+  @parameterized.product(
+      token=("café_unknown", "<|用户|>"),
+      normalize_tokens=("none", "gpt2", "decode"),
+  )
+  def test_literal_unknown_token_survives_normalization(
+      self, token, normalize_tokens
+  ):
+    tokenizer = _build_tokenizer()
+    tokenizer.add_special_tokens({
+        "unk_token": transformers.AddedToken(
+            token, normalized=False, special=True
+        )
+    })
+    token_id = tokenizer.unk_token_id
+    serialized = tokenizer_to_sentencepiece_lib.convert(
+        tokenizer, normalize_tokens
+    )
+    proto = spm_model.ModelProto.FromString(serialized)
+    processor = spm.SentencePieceProcessor()
+    processor.LoadFromSerializedProto(serialized)
+    self.assertEqual(token_id, proto.trainer_spec.unk_id)
+    self.assertEqual(token, proto.trainer_spec.unk_piece)
+    self.assertEqual(token, proto.pieces[token_id].piece)
+    self.assertEqual(_PIECE_TYPE.UNKNOWN, proto.pieces[token_id].type)
+
+  def test_non_byte_level_metaspace_added_token_still_normalizes(self):
+    backend = tokenizers.Tokenizer(
+        tokenizers.models.BPE(
+            vocab={"<unk>": 0, "▁": 1, "▁▁": 2, "a": 3},
+            merges=[("▁", "▁")],
+            unk_token="<unk>",
+        )
+    )
+    backend.normalizer = tokenizers.normalizers.Replace(" ", "▁")
+    backend.decoder = tokenizers.decoders.Replace("▁", " ")
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="<unk>"
+    )
+    tokenizer.add_tokens([transformers.AddedToken("▁▁", normalized=False)])
+    proto, processor = _convert(tokenizer)
+    token_id = tokenizer.convert_tokens_to_ids("▁▁")
+    self.assertEqual("  ", proto.pieces[token_id].piece)
+    self.assertEqual(
+        tokenizer.encode("a  a", add_special_tokens=False),
+        tokenizer_to_sentencepiece_lib._encode_by_spm(processor, "a  a"),
+    )
 
   def test_non_sentencepiece_vocab_file_builds_from_the_tokenizer(self):
     # A byte-level BPE tokenizer such as Qwen2's points vocab_file at its
